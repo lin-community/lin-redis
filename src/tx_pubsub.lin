@@ -1,0 +1,197 @@
+//! Optimistic-locking `WATCH`/`MULTI`/`EXEC` session state and thread-safe bounded-queue
+//! real-time `PUB/SUB` broker supporting RESP2 arrays and RESP3 Push frames.
+
+import core.atomic
+
+pub const MAX_TX_QUEUE: I64 = 4096
+pub const SUBSCRIBER_QUEUE_CAP: I64 = 256
+
+/// Per-connection optimistic transaction state (`WATCH`/`UNWATCH`/`MULTI`/`EXEC`/`DISCARD`).
+pub struct TxSession {
+	pub watched: Map[String, I64]
+	pub inMulti: Bool
+	pub queue: List[List[String]]
+}
+
+def TxSession {
+	pub fun New() -> TxSession {
+		TxSession{ watched: [:]; inMulti: false; queue: [] }
+	}
+
+	pub fun Watch(self, store: RedisStore, keys: List[String]) {
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			if !self.watched.Has(k) {
+				self.watched.Set(k, store.KeyVersion(k))
+			}
+			i += 1
+		}
+	}
+
+	pub fun Unwatch(var self) {
+		self.watched = [:]
+	}
+
+	pub fun Reset(var self) {
+		self.watched = [:]
+		self.inMulti = false
+		self.queue = []
+	}
+}
+
+/// Bounded-queue subscriber handle registered inside `PubSubHub`.
+@When(BuildTarget.HAS_THREADS)
+pub struct SubHandle {
+	pub id: I64
+	pub proto: I64
+	pub inbox: Channel[List[U8]]
+	pub channels: Map[String, Bool]
+	pub patterns: Map[String, Bool]
+	pub dropped: ^atomic.I64
+}
+
+@When(BuildTarget.HAS_THREADS)
+def SubHandle {
+	pub fun New(id: I64, proto: I64) -> SubHandle {
+		SubHandle{
+			id: id
+			proto: proto
+			inbox: Channel[List[U8]].New(SUBSCRIBER_QUEUE_CAP)
+			channels: [:]
+			patterns: [:]
+			dropped: box atomic.I64.New(0)
+		}
+	}
+
+	pub fun SubCount(self) -> I64 {
+		self.channels.Len() + self.patterns.Len()
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+struct PubSubInner {
+	subs: Map[I64, ^SubHandle]
+	nextSubId: I64
+	totalPublished: I64
+	totalDropped: I64
+}
+
+/// Thread-safe multi-client PUB/SUB hub with non-blocking bounded per-subscriber delivery.
+@When(BuildTarget.HAS_THREADS)
+pub struct PubSubHub {
+	inner: ^PubSubInner
+	lock: StoreLock
+}
+
+@When(BuildTarget.HAS_THREADS)
+def PubSubHub {
+	pub fun New() -> PubSubHub {
+		PubSubHub{
+			inner: box PubSubInner{
+				subs: [:]
+				nextSubId: 1
+				totalPublished: 0
+				totalDropped: 0
+			}
+			lock: StoreLock.New()
+		}
+	}
+
+	pub fun Register(self, proto: I64) -> ^SubHandle {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let id = (*st).nextSubId
+		(*st).nextSubId += 1
+		let h = box SubHandle.New(id, proto)
+		(*st).subs.Set(id, h)
+		h
+	}
+
+	pub fun Unregister(self, id: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if let .Some(h) = (*self.inner).subs.Get(id) {
+			(*h).inbox.Close()
+		}
+		_ = (*self.inner).subs.Delete(id)
+	}
+
+	pub fun Subscribe(self, sub: ^SubHandle, channel: String) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*sub).channels.Set(channel, true)
+		(*sub).SubCount()
+	}
+
+	pub fun Unsubscribe(self, sub: ^SubHandle, channel: String) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		_ = (*sub).channels.Delete(channel)
+		(*sub).SubCount()
+	}
+
+	pub fun PSubscribe(self, sub: ^SubHandle, pattern: String) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*sub).patterns.Set(pattern, true)
+		(*sub).SubCount()
+	}
+
+	pub fun PUnsubscribe(self, sub: ^SubHandle, pattern: String) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		_ = (*sub).patterns.Delete(pattern)
+		(*sub).SubCount()
+	}
+
+	/// Publishes `payload` to all matching exact and pattern subscribers without blocking slow consumers.
+	/// Returns the number of subscribers notified.
+	pub fun Publish(self, channel: String, payload: String) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		(*st).totalPublished += 1
+		let ids = (*st).subs.Keys()
+		var delivered: I64 = 0
+		var i: I64 = 0
+		for i < ids.Len() {
+			if let .Some(sub) = (*st).subs.Get(ids[i]) {
+				let proto = (*sub).proto
+				if (*sub).channels.Has(channel) {
+					let frame = List[U8].WithCapacity(64 + channel.Len() + payload.Len())
+					EncodeRespInto(frame, .Push([.Bulk("message"), .Bulk(channel), .Bulk(payload)]), proto)
+					if (*sub).inbox.TrySend(frame) == .Ok {
+						delivered += 1
+					} else {
+						_ = (*(*sub).dropped).FetchAdd(1)
+						(*st).totalDropped += 1
+					}
+				}
+				let pats = (*sub).patterns.Keys()
+				var pi: I64 = 0
+				for pi < pats.Len() {
+					let pat = pats[pi]
+					if MatchGlob(channel, pat) {
+						let frame = List[U8].WithCapacity(80 + pat.Len() + channel.Len() + payload.Len())
+						EncodeRespInto(
+							frame,
+							.Push([.Bulk("pmessage"), .Bulk(pat), .Bulk(channel), .Bulk(payload)]),
+							proto,
+						)
+						if (*sub).inbox.TrySend(frame) == .Ok {
+							delivered += 1
+						} else {
+							_ = (*(*sub).dropped).FetchAdd(1)
+							(*st).totalDropped += 1
+						}
+					}
+					pi += 1
+				}
+			}
+			i += 1
+		}
+		delivered
+	}
+}

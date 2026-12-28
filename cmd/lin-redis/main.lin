@@ -1,0 +1,73 @@
+//! Standalone single-binary RESP2/RESP3 Redis-compatible server CLI for `lin-redis`.
+//!
+//! Usage:
+//!   lin-redis [--listen 127.0.0.1:6379] [--data /path/to/dir] [--requirepass secret]
+//!             [--maxkeys 100000] [--maxmem 67108864] [--aof] [--max-conns 512]
+
+import lin_redis
+import std.os
+import std.strings
+
+pub fun Main() -> I64 {
+	let args = os.Args()
+	var cfg = lin_redis.ServerConfig.Default()
+
+	var i: I64 = 1
+	for i < args.Len() {
+		let a = args[i]
+		if a == "--listen" && i + 1 < args.Len() {
+			cfg.listenAddr = args[i + 1]
+			i += 2
+		} else if a == "--data" && i + 1 < args.Len() {
+			cfg.dataDir = args[i + 1]
+			i += 2
+		} else if a == "--requirepass" && i + 1 < args.Len() {
+			cfg.requirePass = args[i + 1]
+			i += 2
+		} else if a == "--aof" {
+			cfg.enableAof = true
+			i += 1
+		} else if a == "--maxkeys" && i + 1 < args.Len() {
+			if let .Some(n) = I64.Parse(args[i + 1]) {
+				if n >= 0 {
+					cfg.maxKeys = n
+				}
+			}
+			i += 2
+		} else if a == "--maxmem" && i + 1 < args.Len() {
+			if let .Some(n) = I64.Parse(args[i + 1]) {
+				if n >= 0 {
+					cfg.maxMemoryBytes = n
+				}
+			}
+			i += 2
+		} else if a == "--max-conns" && i + 1 < args.Len() {
+			if let .Some(n) = I64.Parse(args[i + 1]) {
+				if n >= 1 && n <= 8192 {
+					cfg.maxConns = n
+				}
+			}
+			i += 2
+		} else {
+			i += 1
+		}
+	}
+
+	let srv = match lin_redis.RedisServer.Bind(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("lin-redis: bind failed: " + e.ToString())
+			return 1
+		}
+	}
+	let authMode = if cfg.requirePass.Len() > 0 {
+		"requirepass"
+	} else {
+		"open"
+	}
+	let aofMode = if cfg.enableAof { "on" } else { "off" }
+	Println("lin-redis listening on redis://" + cfg.listenAddr + " (port=" +
+		(srv.Port() as I64).ToString() + ", auth=" + authMode + ", aof=" + aofMode + ")")
+	srv.ServeLoop()
+	0
+}

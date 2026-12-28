@@ -1,0 +1,17 @@
+[package]
+name = "lin-redis"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server with SkipList ZSet, TTL/LRU eviction, WATCH/MULTI/EXEC, PUB/SUB, AOF, LZ4+CRC32C RDB, constant-time AUTH, and Prometheus metrics."
+description_zh = "纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能服务端：跳表 ZSet、五大结构、TTL/LRU 淘汰、WATCH/MULTI/EXEC、实时 PUB/SUB、AOF、LZ4+CRC32C RDB 快照、常数时间 AUTH 与 Prometheus 指标。"
+license = "Apache-2.0"
+
+[[bin]]
+name = "lin-redis"
+entry = "cmd/lin-redis"
+
+[dependencies]
+"lin-community/lz4" = ">=0.1.3"
+"lin-community/storage-kit" = ">=0.1.0"
+"lin-community/prometheus" = ">=0.2.1"

@@ -1,0 +1,103 @@
+//! Microbenchmarks for `lin-redis`: 16-command RESP pipeline parse, Store GET/SET,
+//! 2k-element SkipList ZSet add/range, Hash operations, and LZ4+CRC32C RDB save/load.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+pub fun BenchRespParsePipeline16(b: ^testing.Bench) {
+	let pipe = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 16 {
+		EncodeCommandInto(pipe, ["SET", "key:" + i.ToString(), "value-payload-0123456789"])
+		i += 1
+	}
+	let sl = pipe.AsSlice()
+	b.SetBytes(sl.Len())
+	let args = List[String].WithCapacity(4)
+	b.Iter { =>
+		var pos: I64 = 0
+		var cnt: I64 = 0
+		for pos < sl.Len() {
+			match ParseCommandFrameInto(sl, pos, args) {
+				.Ok(.Some(consumed)) => {
+					pos += consumed
+					cnt += args.Len()
+				}
+				_ => break
+			}
+		}
+		b.Keep(cnt)
+	}
+}
+
+@Bench
+pub fun BenchStoreGetSet(b: ^testing.Bench) {
+	let store = RedisStore.New(StoreConfig.Default())
+	let setCmd: List[String] = ["SET", "hot:key", "value-payload-0123456789abcdef"]
+	let getCmd: List[String] = ["GET", "hot:key"]
+	_ = store.Execute(setCmd, 1000)
+	b.Iter { =>
+		let r1 = store.Execute(setCmd, 1000)
+		let r2 = store.Execute(getCmd, 1000)
+		match r2.0 {
+			.Bulk(s) => b.Keep(s.Len() + (if r1.1 { 1 } else { 0 }))
+			_ => {}
+		}
+	}
+}
+
+@Bench
+pub fun BenchZsetAddRange2k(b: ^testing.Bench) {
+	let zs = ZSet.New()
+	var i: I64 = 0
+	for i < 2000 {
+		_ = zs.Add("member-" + i.ToString(), i as F64 * 1.25, false, false, false, false)
+		i += 1
+	}
+	let toggle = box 0
+	b.Iter { =>
+		*toggle += 1
+		let sc = 1000.0 + (*toggle % 50) as F64
+		_ = zs.Add("member-1000", sc, false, false, false, false)
+		let top = zs.Range(990, 1009, false)
+		b.Keep(top.Len())
+	}
+}
+
+@Bench
+pub fun BenchHashOps(b: ^testing.Bench) {
+	let store = RedisStore.New(StoreConfig.Default())
+	let hset: List[String] = ["HSET", "user:1", "name", "alice", "role", "admin", "score", "100"]
+	let hget: List[String] = ["HGET", "user:1", "name"]
+	_ = store.Execute(hset, 1000)
+	b.Iter { =>
+		_ = store.Execute(hset, 1000)
+		let r = store.Execute(hget, 1000)
+		match r.0 {
+			.Bulk(s) => b.Keep(s.Len())
+			_ => {}
+		}
+	}
+}
+
+@Bench
+pub fun BenchRdbSaveLoadLz4(b: ^testing.Bench) {
+	let src = RedisStore.New(StoreConfig.Default())
+	var i: I64 = 0
+	for i < 200 {
+		_ = src.Execute(["SET", "k:" + i.ToString(), "compressible-redis-value-payload-" + (i % 10).ToString()], 1000)
+		i += 1
+	}
+	let probe = EncodeRdbBytes(src, 1000)
+	b.SetBytes(probe.Len())
+	let dst = RedisStore.New(StoreConfig.Default())
+	b.Iter { =>
+		let blob = EncodeRdbBytes(src, 1000)
+		match DecodeRdbBytes(dst, blob.AsSlice(), 1000) {
+			.Ok(n) => b.Keep(n)
+			.Err(_) => {}
+		}
+	}
+}

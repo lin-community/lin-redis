@@ -1,0 +1,715 @@
+//! Multi-connection pipelined RESP2/RESP3 TCP server with constant-time `AUTH`,
+//! brute-force rate limiting, `HELLO 2|3`, `WATCH`/`MULTI`/`EXEC`, real-time `PUB/SUB`,
+//! AOF + LZ4/CRC32C RDB persistence, and background TTL expiration.
+
+import core.atomic
+import std.crypto
+import std.fs
+import std.net
+import std.strings
+import std.time
+
+pub const MAX_AUTH_FAILS_PER_WINDOW: I64 = 10
+pub const AUTH_WINDOW_MS: I64 = 10_000
+pub const MAX_TRACKED_AUTH_IPS: I64 = 4096
+
+/// Constant-time password verifier using `std.crypto.ConstantTimeEq` and `std.crypto.Zeroize()`.
+/// Does NOT early-return on length mismatch (runs constant-time compare against dummy buffer).
+pub fun VerifyAuthPassword(provided: String, expected: String) -> Bool {
+	let pRaw = provided.Bytes()
+	let eRaw = expected.Bytes()
+	let pBuf = List[U8].WithCapacity(pRaw.Len())
+	if pRaw.Len() > 0 {
+		pBuf.AppendSlice(pRaw)
+	}
+	defer crypto.Zeroize(pBuf.AsSlice())
+	let eBuf = List[U8].WithCapacity(eRaw.Len())
+	if eRaw.Len() > 0 {
+		eBuf.AppendSlice(eRaw)
+	}
+	defer crypto.Zeroize(eBuf.AsSlice())
+
+	if pBuf.Len() != eBuf.Len() {
+		// Still execute constant-time compare of equal length to avoid timing oracle.
+		let dummy = List[U8].WithCapacity(eBuf.Len())
+		var i: I64 = 0
+		for i < eBuf.Len() {
+			dummy.Push(0u8)
+			i += 1
+		}
+		_ = crypto.ConstantTimeEq(dummy.AsSlice(), eBuf.AsSlice())
+		return false
+	}
+	crypto.ConstantTimeEq(pBuf.AsSlice(), eBuf.AsSlice())
+}
+
+struct AuthFailBucket {
+	windowStartMs: I64
+	fails: I64
+}
+
+/// Bounded per-IP failed AUTH attempt rate limiter against password brute-forcing.
+pub struct AuthRateLimiter {
+	buckets: ^Map[String, AuthFailBucket]
+	lock: StoreLock
+}
+
+def AuthRateLimiter {
+	pub fun New() -> AuthRateLimiter {
+		let m: Map[String, AuthFailBucket] = [:]
+		AuthRateLimiter{ buckets: box m; lock: StoreLock.New() }
+	}
+
+	pub fun IsBlocked(self, ip: String, nowMs: I64) -> Bool {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if let .Some(b) = (*self.buckets).Get(ip) {
+			if nowMs - b.windowStartMs <= AUTH_WINDOW_MS && b.fails >= MAX_AUTH_FAILS_PER_WINDOW {
+				return true
+			}
+		}
+		false
+	}
+
+	pub fun RecordFailure(self, ip: String, nowMs: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.buckets).Len() >= MAX_TRACKED_AUTH_IPS && !(*self.buckets).Has(ip) {
+			*self.buckets = [:]
+		}
+		if let .Some(b) = (*self.buckets).Get(ip) {
+			if nowMs - b.windowStartMs <= AUTH_WINDOW_MS {
+				(*self.buckets).Set(ip, AuthFailBucket{ windowStartMs: b.windowStartMs; fails: b.fails + 1 })
+				return
+			}
+		}
+		(*self.buckets).Set(ip, AuthFailBucket{ windowStartMs: nowMs; fails: 1 })
+	}
+
+	pub fun ResetIp(self, ip: String) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		_ = (*self.buckets).Delete(ip)
+	}
+}
+
+/// Server configuration for `RedisServer`.
+pub struct ServerConfig {
+	pub listenAddr: String
+	pub dataDir: String
+	pub requirePass: String
+	pub enableAof: Bool
+	pub maxKeys: I64
+	pub maxMemoryBytes: I64
+	pub maxConns: I64
+}
+
+def ServerConfig {
+	pub fun Default() -> ServerConfig {
+		ServerConfig{
+			listenAddr: "127.0.0.1:6379"
+			dataDir: ""
+			requirePass: ""
+			enableAof: false
+			maxKeys: 0
+			maxMemoryBytes: 0
+			maxConns: 512
+		}
+	}
+}
+
+/// Multi-connection pipelined RESP2/RESP3 Redis server.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub struct RedisServer {
+	pub store: RedisStore
+	pub hub: PubSubHub
+	pub aof: AofManager
+	pub authLimiter: AuthRateLimiter
+	config: ServerConfig
+	rdbPath: String
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+	activeConns: ^atomic.I64
+	nextClientId: ^atomic.I64
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+def RedisServer {
+	pub fun Bind(cfg: ServerConfig) -> RedisServer ! RedisErr {
+		let store = RedisStore.New(StoreConfig{ maxKeys: cfg.maxKeys; maxMemoryBytes: cfg.maxMemoryBytes })
+		var rdbPath = ""
+		var aofPath = ""
+		if cfg.dataDir.Len() > 0 {
+			_ = fs.EnsureDir(cfg.dataDir)
+			rdbPath = cfg.dataDir + "/dump.linrdb"
+			aofPath = cfg.dataDir + "/appendonly.aof"
+		}
+		let aof = AofManager.New(aofPath, cfg.enableAof && aofPath.Len() > 0)
+		let nowMs = NowMillis()
+		// Load RDB snapshot first if present, then replay any newer AOF entries (truncating torn tail).
+		if rdbPath.Len() > 0 && fs.Exists(rdbPath) {
+			_ = try LoadRdbFile(store, rdbPath, nowMs)
+		}
+		if cfg.enableAof && aofPath.Len() > 0 && fs.Exists(aofPath) {
+			_ = try aof.ReplayAndTruncate(store, nowMs)
+		}
+
+		let addr = match net.SocketAddr.Parse(cfg.listenAddr) {
+			.Some(a) => a
+			.None => return .Err(RedisErr.New("ERR", "invalid listenAddr: " + cfg.listenAddr))
+		}
+		let ln = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(RedisErr.New("ERR", "tcp listen failed: " + e.ToString()))
+		}
+		let port = ln.Port()
+		.Ok(RedisServer{
+			store: store
+			hub: PubSubHub.New()
+			aof: aof
+			authLimiter: AuthRateLimiter.New()
+			config: cfg
+			rdbPath: rdbPath
+			listener: ln
+			boundPort: port
+			stopped: box atomic.Bool.New(false)
+			activeConns: box atomic.I64.New(0)
+			nextClientId: box atomic.I64.New(1)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	pub fun ServeLoop(self) {
+		// Background active TTL expiration sweeper (every 200ms).
+		let stopPtr = self.stopped
+		let st = self.store
+		_ = spawn {
+			for !(*stopPtr).Load() {
+				time.SleepMillis(200)
+				if (*stopPtr).Load() {
+					break
+				}
+				_ = st.SweepExpired(NowMillis(), 64)
+			}
+		}
+
+		let ln = self.listener
+		let maxC = if self.config.maxConns > 0 {
+			self.config.maxConns
+		} else {
+			512
+		}
+		for !(*self.stopped).Load() {
+			match ln.Accept() {
+				.Ok(stream) => {
+					if (*self.stopped).Load() {
+						var s = stream
+						s.Close()
+						break
+					}
+					let cur = (*self.activeConns).FetchAdd(1) + 1
+					if cur > maxC {
+						_ = (*self.activeConns).FetchSub(1)
+						var s = stream
+						let err = "-ERR max number of clients reached\r\n".Bytes()
+						_ = WriteAllRedis(var s, err)
+						s.Close()
+						continue
+					}
+					self.store.Metrics().clientsGauge.Set(cur as F64)
+					let srv = self
+					let cid = (*self.nextClientId).FetchAdd(1)
+					_ = spawn {
+						defer {
+							let after = (*srv.activeConns).FetchSub(1) - 1
+							srv.store.Metrics().clientsGauge.Set(after as F64)
+						}
+						HandleRedisClient(srv, stream, cid)
+					}
+				}
+				.Err(_) => {
+					if (*self.stopped).Load() {
+						break
+					}
+					time.SleepMillis(2)
+				}
+			}
+		}
+	}
+
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var ln = self.listener
+		ln.Close()
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun WriteAllRedis(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	let n = data.Len()
+	for pos < n {
+		match stream.Write(data[pos..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				pos += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun CompactRxBuf(buf: List[U8], pos: I64) -> I64 {
+	if pos == 0 {
+		return 0
+	}
+	let rem = buf.Len() - pos
+	if rem <= 0 {
+		buf.Clear()
+		return 0
+	}
+	if pos >= 8192 {
+		let next = List[U8].WithCapacity(rem)
+		next.AppendSlice(buf.AsSlice()[pos..buf.Len()])
+		buf.Clear()
+		buf.AppendSlice(next.AsSlice())
+		return 0
+	}
+	pos
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun HandleRedisClient(srv: RedisServer, stream0: net.TcpStream, clientId: I64) {
+	var stream = stream0
+	defer stream.Close()
+	_ = stream.SetNoDelay(true)
+	stream.SetReadTimeout(time.Duration.FromMillis(60000))
+	stream.SetWriteTimeout(time.Duration.FromMillis(30000))
+
+	let peerIp = match stream.PeerAddr() {
+		.Ok(addr) => addr.ip.ToString()
+		.Err(_) => "unknown"
+	}
+	let needsAuth = srv.config.requirePass.Len() > 0
+	var authed = !needsAuth
+	var proto: I64 = 2
+	var clientName = ""
+	var tx = TxSession.New()
+	var subOpt: ?^SubHandle = .None
+	let writeLock = StoreLock.New()
+
+	defer {
+		if let .Some(sh) = subOpt {
+			srv.hub.Unregister((*sh).id)
+		}
+	}
+
+	let rxBuf = List[U8].WithCapacity(8192)
+	var rxPos: I64 = 0
+	let txBuf = List[U8].WithCapacity(8192)
+	let cmdArgs = List[String].WithCapacity(8)
+
+	for true {
+		if rxBuf.Len() - rxPos == 0 {
+			match stream.Read(rxBuf, 65536) {
+				.Ok(n) => {
+					if n <= 0 {
+						return
+					}
+				}
+				.Err(_) => return
+			}
+		}
+
+		// Process ALL complete pipelined commands currently buffered in `rxBuf`, batching replies into `txBuf`!
+		let aofBatch: List[List[String]] = []
+		var shouldClose = false
+		var parsedAny = false
+		let nowMs = NowMillis()
+
+		for rxPos < rxBuf.Len() {
+			match ParseCommandFrameInto(rxBuf.AsSlice(), rxPos, cmdArgs) {
+				.Ok(.Some(consumed)) => {
+					parsedAny = true
+					rxPos += consumed
+					if cmdArgs.Len() == 0 {
+						continue
+					}
+					// Ultra-fast pipeline path for authenticated non-MULTI GET/SET/HGET/HSET/INCR/DEL!
+					let verb0 = cmdArgs[0]
+					if authed && !tx.inMulti &&
+							(verb0 == "GET" || verb0 == "SET" || verb0 == "HGET" ||
+							verb0 == "HSET" || verb0 == "INCR" || verb0 == "DEL") {
+						let execRes = srv.store.Execute(cmdArgs, nowMs)
+						if execRes.1 && srv.config.enableAof {
+							let cp = List[String].WithCapacity(cmdArgs.Len())
+							var ci: I64 = 0
+							for ci < cmdArgs.Len() {
+								cp.Push(cmdArgs[ci])
+								ci += 1
+							}
+							aofBatch.Push(cp)
+						}
+						EncodeRespInto(txBuf, execRes.0, proto)
+						continue
+					}
+					let args = List[String].WithCapacity(cmdArgs.Len())
+					var ai0: I64 = 0
+					for ai0 < cmdArgs.Len() {
+						args.Push(cmdArgs[ai0])
+						ai0 += 1
+					}
+					let cmd = args[0].ToAsciiUpper()
+
+					if cmd == "QUIT" {
+						EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						shouldClose = true
+						break
+					}
+
+					// AUTH command (constant-time + per-IP failure rate limit).
+					if cmd == "AUTH" {
+						if !needsAuth {
+							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							continue
+						}
+						if srv.authLimiter.IsBlocked(peerIp, nowMs) {
+							srv.store.Metrics().authFailuresTotal.Inc()
+							EncodeRespInto(txBuf, .Error("ERR too many authentication failures, retry later"), proto)
+							continue
+						}
+						let pass = if args.Len() == 2 {
+							args[1]
+						} else if args.Len() == 3 {
+							args[2]
+						} else {
+							EncodeRespInto(txBuf, .Error("ERR wrong number of arguments for 'auth' command"), proto)
+							continue
+						}
+						if VerifyAuthPassword(pass, srv.config.requirePass) {
+							authed = true
+							srv.authLimiter.ResetIp(peerIp)
+							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						} else {
+							srv.authLimiter.RecordFailure(peerIp, nowMs)
+							srv.store.Metrics().authFailuresTotal.Inc()
+							EncodeRespInto(txBuf, .Error("WRONGPASS invalid username-password pair"), proto)
+						}
+						continue
+					}
+
+					// HELLO [2|3] [AUTH user pass] [SETNAME name]
+					if cmd == "HELLO" {
+						var nextProto = proto
+						var helloOk = true
+						var helloErr = ""
+						if args.Len() >= 2 {
+							if args[1] == "2" {
+								nextProto = 2
+							} else if args[1] == "3" {
+								nextProto = 3
+							} else {
+								helloOk = false
+								helloErr = "NOPROTO unsupported protocol version"
+							}
+						}
+						var hi: I64 = 2
+						for helloOk && hi < args.Len() {
+							let opt = args[hi].ToAsciiUpper()
+							if opt == "AUTH" && hi + 2 < args.Len() {
+								if needsAuth {
+									if srv.authLimiter.IsBlocked(peerIp, nowMs) {
+										helloOk = false
+										helloErr = "ERR too many authentication failures, retry later"
+									} else if VerifyAuthPassword(args[hi + 2], srv.config.requirePass) {
+										authed = true
+										srv.authLimiter.ResetIp(peerIp)
+									} else {
+										srv.authLimiter.RecordFailure(peerIp, nowMs)
+										srv.store.Metrics().authFailuresTotal.Inc()
+										helloOk = false
+										helloErr = "WRONGPASS invalid username-password pair"
+									}
+								}
+								hi += 3
+							} else if opt == "SETNAME" && hi + 1 < args.Len() {
+								clientName = args[hi + 1]
+								hi += 2
+							} else {
+								hi += 1
+							}
+						}
+						if !helloOk {
+							EncodeRespInto(txBuf, .Error(helloErr), proto)
+							continue
+						}
+						if !authed {
+							EncodeRespInto(txBuf, .Error("NOAUTH Authentication required."), proto)
+							continue
+						}
+						proto = nextProto
+						if let .Some(sh) = subOpt {
+							(*sh).proto = proto
+						}
+						let helloMap: List[RespMapPair] = [
+							RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
+							RespMapPair{ key: .Bulk("version"); val: .Bulk("0.1.0") },
+							RespMapPair{ key: .Bulk("proto"); val: .Int(proto) },
+							RespMapPair{ key: .Bulk("id"); val: .Int(clientId) },
+							RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
+							RespMapPair{ key: .Bulk("role"); val: .Bulk("master") },
+						]
+						EncodeRespInto(txBuf, .Map(helloMap), proto)
+						continue
+					}
+
+					// Require AUTH for all other commands when `requirePass` is configured.
+					if !authed {
+						EncodeRespInto(txBuf, .Error("NOAUTH Authentication required."), proto)
+						continue
+					}
+
+					// CLIENT SETNAME / GETNAME / ID
+					if cmd == "CLIENT" && args.Len() >= 2 {
+						let sub = args[1].ToAsciiUpper()
+						if sub == "SETNAME" && args.Len() == 3 {
+							clientName = args[2]
+							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						} else if sub == "GETNAME" {
+							EncodeRespInto(
+								txBuf,
+								if clientName.Len() == 0 {
+									.Null
+								} else {
+									.Bulk(clientName)
+								},
+								proto,
+							)
+						} else if sub == "ID" {
+							EncodeRespInto(txBuf, .Int(clientId), proto)
+						} else {
+							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						}
+						continue
+					}
+
+					// Prometheus METRICS command.
+					if cmd == "METRICS" {
+						EncodeRespInto(txBuf, .Bulk(srv.store.RenderMetrics()), proto)
+						continue
+					}
+
+					// Persistence commands: SAVE / BGSAVE / BGREWRITEAOF / REWRITEAOF
+					if cmd == "SAVE" || cmd == "BGSAVE" {
+						if srv.rdbPath.Len() == 0 {
+							EncodeRespInto(txBuf, .Error("ERR persistence data directory not configured"), proto)
+						} else {
+							match SaveRdbFile(srv.store, srv.rdbPath, nowMs) {
+								.Ok(_) => EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+								.Err(e) => EncodeRespInto(txBuf, .Error(e.ToString()), proto)
+							}
+						}
+						continue
+					}
+					if cmd == "REWRITEAOF" || cmd == "BGREWRITEAOF" {
+						match srv.aof.Rewrite(srv.store, nowMs) {
+							.Ok(_) => EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							.Err(e) => EncodeRespInto(txBuf, .Error(e.ToString()), proto)
+						}
+						continue
+					}
+
+					// PUB/SUB commands!
+					if cmd == "PUBLISH" {
+						if args.Len() != 3 {
+							EncodeRespInto(txBuf, .Error("ERR wrong number of arguments for 'publish' command"), proto)
+						} else {
+							let n = srv.hub.Publish(args[1], args[2])
+							EncodeRespInto(txBuf, .Int(n), proto)
+						}
+						continue
+					}
+					if cmd == "SUBSCRIBE" || cmd == "PSUBSCRIBE" || cmd == "UNSUBSCRIBE" || cmd == "PUNSUBSCRIBE" {
+						let sh = match subOpt {
+							.Some(existing) => existing
+							.None => {
+								let created = srv.hub.Register(proto)
+								subOpt = .Some(created)
+								// Start async push writer coroutine delivering published frames to this TCP stream.
+								let pumpStream = stream
+								let pumpLock = writeLock
+								let pumpInbox = (*created).inbox
+								_ = spawn {
+									var ps = pumpStream
+									for true {
+										match <-pumpInbox {
+											.Some(frame) => {
+												pumpLock.Lock()
+												let ok = WriteAllRedis(var ps, frame.AsSlice())
+												pumpLock.Unlock()
+												if !ok {
+													break
+												}
+											}
+											.None => break
+										}
+									}
+								}
+								created
+							}
+						}
+						var si: I64 = 1
+						for si < args.Len() {
+							let ch = args[si]
+							let cnt = if cmd == "SUBSCRIBE" {
+								srv.hub.Subscribe(sh, ch)
+							} else if cmd == "PSUBSCRIBE" {
+								srv.hub.PSubscribe(sh, ch)
+							} else if cmd == "UNSUBSCRIBE" {
+								srv.hub.Unsubscribe(sh, ch)
+							} else {
+								srv.hub.PUnsubscribe(sh, ch)
+							}
+							let kind = cmd.ToAsciiLower()
+							EncodeRespInto(txBuf, .Push([.Bulk(kind), .Bulk(ch), .Int(cnt)]), proto)
+							si += 1
+						}
+						continue
+					}
+
+					// Optimistic Transactions: WATCH / UNWATCH / MULTI / EXEC / DISCARD
+					if cmd == "WATCH" {
+						if tx.inMulti {
+							EncodeRespInto(txBuf, .Error("ERR WATCH inside MULTI is not allowed"), proto)
+						} else if args.Len() < 2 {
+							EncodeRespInto(txBuf, .Error("ERR wrong number of arguments for 'watch' command"), proto)
+						} else {
+							let keys: List[String] = []
+							var wi: I64 = 1
+							for wi < args.Len() {
+								keys.Push(args[wi])
+								wi += 1
+							}
+							tx.Watch(srv.store, keys)
+							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						}
+						continue
+					}
+					if cmd == "UNWATCH" {
+						tx.Unwatch()
+						EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						continue
+					}
+					if cmd == "MULTI" {
+						if tx.inMulti {
+							EncodeRespInto(txBuf, .Error("ERR MULTI calls can not be nested"), proto)
+						} else {
+							tx.inMulti = true
+							tx.queue = []
+							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						}
+						continue
+					}
+					if cmd == "DISCARD" {
+						if !tx.inMulti {
+							EncodeRespInto(txBuf, .Error("ERR DISCARD without MULTI"), proto)
+						} else {
+							tx.Reset()
+							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						}
+						continue
+					}
+					if cmd == "EXEC" {
+						if !tx.inMulti {
+							EncodeRespInto(txBuf, .Error("ERR EXEC without MULTI"), proto)
+						} else {
+							let res = srv.store.ExecMulti(tx.watched, tx.queue, nowMs)
+							tx.Reset()
+							var ai: I64 = 0
+							for ai < res.1.Len() {
+								aofBatch.Push(res.1[ai])
+								ai += 1
+							}
+							EncodeRespInto(txBuf, res.0, proto)
+						}
+						continue
+					}
+					if tx.inMulti {
+						if tx.queue.Len() >= MAX_TX_QUEUE {
+							EncodeRespInto(txBuf, .Error("ERR transaction queue exceeded MAX_TX_QUEUE (4096)"), proto)
+						} else {
+							tx.queue.Push(args)
+							EncodeRespInto(txBuf, .SimpleString("QUEUED"), proto)
+						}
+						continue
+					}
+
+					// Regular store command execution.
+					let execRes = srv.store.Execute(args, nowMs)
+					if execRes.1 {
+						aofBatch.Push(args)
+					}
+					EncodeRespInto(txBuf, execRes.0, proto)
+				}
+				.Ok(.None) => {
+					break
+				}
+				.Err(e) => {
+					EncodeRespInto(txBuf, .Error(e.ToString()), proto)
+					shouldClose = true
+					break
+				}
+			}
+		}
+
+		// Batch-append any write commands from this pipeline to AOF.
+		if aofBatch.Len() > 0 {
+			srv.aof.AppendBatch(aofBatch)
+		}
+
+		// Flush entire batched pipeline response in ONE write call!
+		if txBuf.Len() > 0 {
+			writeLock.Lock()
+			let ok = WriteAllRedis(var stream, txBuf.AsSlice())
+			writeLock.Unlock()
+			txBuf.Clear()
+			if !ok {
+				return
+			}
+		}
+		rxPos = CompactRxBuf(rxBuf, rxPos)
+		if shouldClose {
+			return
+		}
+		if !parsedAny {
+			if rxBuf.Len() - rxPos >= MAX_PIPELINE_BUF {
+				let err = "-ERR Protocol error: pipeline buffer limit exceeded (32MiB)\r\n".Bytes()
+				writeLock.Lock()
+				_ = WriteAllRedis(var stream, err)
+				writeLock.Unlock()
+				return
+			}
+			match stream.Read(rxBuf, 65536) {
+				.Ok(n) => {
+					if n <= 0 {
+						return
+					}
+				}
+				.Err(_) => return
+			}
+		}
+	}
+}

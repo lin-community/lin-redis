@@ -1,0 +1,373 @@
+//! Comprehensive unit, adversarial, concurrency (`--race`), persistence, and real TCP tests
+//! for `lin-redis`: RESP2/RESP3, anti-OOM caps, ReDoS-proof Glob, 5 data types + 2,000-element
+//! SkipList ZSet, TTL & LRU eviction, WATCH/MULTI/EXEC races, TCP PUB/SUB, AOF torn-tail
+//! recovery, LZ4+CRC32C RDB 1-bit tamper detection, and constant-time AUTH + rate limit.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.fs
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@Test
+pub fun TestResp2Resp3CodecAntiOomAndRedosGlob(t: ^testing.Test) {
+	// 1. RESP2 & RESP3 roundtrip (Null, Bool, Double, Map, Set, Push, Array).
+	let sample = RespValue.Map([
+		RespMapPair{ key: .Bulk("ok"); val: .Bool(true) },
+		RespMapPair{ key: .Bulk("score"); val: .Double(42.5) },
+		RespMapPair{ key: .Bulk("empty"); val: .Null },
+		RespMapPair{ key: .Bulk("tags"); val: .Set([.Bulk("a"), .Bulk("b")]) },
+	])
+	let buf3 = List[U8].WithCapacity(128)
+	EncodeRespInto(buf3, sample, 3)
+	let wire3 = String.FromBytes(buf3.AsSlice())
+	t.Assert(
+		wire3.StartsWith("%4\r\n") && wire3.Contains("#t\r\n") && wire3.Contains("_\r\n") && wire3.Contains("~2\r\n"),
+		"RESP3 wire encoding: " + wire3,
+	)
+	match ParseRespValue(buf3.AsSlice(), 0, 0) {
+		.Ok(.Some(pair)) => t.Equal(pair.1, buf3.Len(), "RESP3 decode consumed all bytes")
+		_ => t.Fail("RESP3 decode failed")
+	}
+
+	// RESP2 downgrades Map/Set/Null/Bool cleanly.
+	let buf2 = List[U8].WithCapacity(128)
+	EncodeRespInto(buf2, sample, 2)
+	let wire2 = String.FromBytes(buf2.AsSlice())
+	t.Assert(
+		wire2.StartsWith("*8\r\n") && wire2.Contains(":1\r\n") && wire2.Contains("$-1\r\n"),
+		"RESP2 downgrade: " + wire2,
+	)
+
+	// Inline command parsing.
+	match ParseCommandFrame("SET \"hello world\" 123\r\n".Bytes(), 0) {
+		.Ok(.Some(pair)) => {
+			t.Equal(pair.0.Len(), 3, "inline arg count")
+			t.Equal(pair.0[1], "hello world", "inline quoted arg")
+		}
+		_ => t.Fail("inline command parse failed")
+	}
+
+	// 2. Anti-OOM guards: oversized Bulk (>16MiB), oversized Array (>65536), deep nesting (>16).
+	match ParseCommandFrame("*1\r\n$33554432\r\nabc\r\n".Bytes(), 0) {
+		.Err(_) => {}
+		_ => t.Fail("32MiB bulk must be rejected")
+	}
+	match ParseCommandFrame("*100000\r\n$1\r\na\r\n".Bytes(), 0) {
+		.Err(_) => {}
+		_ => t.Fail("100k array len must be rejected")
+	}
+	let deepSb = StringBuilder.WithCapacity(128)
+	var d: I64 = 0
+	for d < 25 {
+		deepSb.Append("*1\r\n")
+		d += 1
+	}
+	deepSb.Append(":1\r\n")
+	match ParseRespValue(deepSb.Build().Bytes(), 0, 0) {
+		.Err(_) => {}
+		_ => t.Fail("25-deep RESP nesting must be rejected")
+	}
+
+	// 3. ReDoS-proof iterative Glob on classic exponential backtracking trap `a*a*a*a*a*a*b`.
+	let trapText = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"
+	let trapPat = "a*a*a*a*a*a*a*a*a*a*b"
+	let t0 = NowMillis()
+	t.Assert(!MatchGlob(trapText, trapPat), "ReDoS pattern must return false cleanly")
+	t.Assert(NowMillis() - t0 < 500, "iterative Glob must complete instantaneously without backtracking blowup")
+	t.Assert(MatchGlob("user:42:profile", "user:[0-9]*:p?ofile"), "glob char class + ? + *")
+}
+
+@Test
+pub fun TestFiveDataTypes2kZSetTtlAndLruEviction(t: ^testing.Test) {
+	let store = RedisStore.New(StoreConfig{ maxKeys: 0; maxMemoryBytes: 0 })
+	let now: I64 = 100_000
+
+	// 1. String + NX/XX/EX/INCR/APPEND/GETRANGE
+	let r1 = store.Execute(["SET", "k1", "10", "EX", "5"], now)
+	t.Assert(r1.1, "SET is write")
+	let rNx = store.Execute(["SET", "k1", "99", "NX"], now)
+	t.Assert(!rNx.1, "SET NX on existing key must not write")
+	let rIncr = store.Execute(["INCRBY", "k1", "5"], now)
+	match rIncr.0 {
+		.Int(v) => t.Equal(v, 15, "INCRBY 5")
+		_ => t.Fail("expected Int 15")
+	}
+	// Expired at now + 6000!
+	match store.Execute(["GET", "k1"], now + 6000).0 {
+		.Null => {}
+		_ => t.Fail("k1 must expire after 5s")
+	}
+
+	// 2. Hash
+	_ = store.Execute(["HSET", "h1", "f1", "v1", "cnt", "10"], now)
+	match store.Execute(["HINCRBY", "h1", "cnt", "7"], now).0 {
+		.Int(v) => t.Equal(v, 17, "HINCRBY")
+		_ => t.Fail("expected Int 17")
+	}
+	match store.Execute(["HGET", "h1", "f1"], now).0 {
+		.Bulk(s) => t.Equal(s, "v1", "HGET")
+		_ => t.Fail("expected Bulk v1")
+	}
+
+	// 3. List O(1) ring deque
+	_ = store.Execute(["RPUSH", "l1", "b", "c"], now)
+	_ = store.Execute(["LPUSH", "l1", "a"], now)
+	match store.Execute(["LRANGE", "l1", "0", "-1"], now).0 {
+		.Array(arr) => {
+			t.Equal(arr.Len(), 3, "LRANGE len 3")
+			match arr[0] {
+				.Bulk(s) => t.Equal(s, "a", "LPUSH head")
+				_ => t.Fail("expected a")
+			}
+		}
+		_ => t.Fail("expected array")
+	}
+	match store.Execute(["RPOP", "l1"], now).0 {
+		.Bulk(s) => t.Equal(s, "c", "RPOP tail")
+		_ => t.Fail("expected c")
+	}
+
+	// 4. Set (SUNION / SINTER / SDIFF)
+	_ = store.Execute(["SADD", "s1", "a", "b", "c"], now)
+	_ = store.Execute(["SADD", "s2", "b", "c", "d"], now)
+	match store.Execute(["SINTER", "s1", "s2"], now).0 {
+		.Set(items) => t.Equal(items.Len(), 2, "SINTER size 2")
+		_ => t.Fail("expected Set")
+	}
+	match store.Execute(["SDIFF", "s1", "s2"], now).0 {
+		.Set(items) => t.Equal(items.Len(), 1, "SDIFF size 1")
+		_ => t.Fail("expected Set")
+	}
+
+	// 5. 2,000-element SkipList ZSet (O(log N) ZADD, ZRANK, ZREVRANK, ZRANGE, ZRANGEBYSCORE, ZPOPMAX)
+	let zs = ZSet.New()
+	var i: I64 = 0
+	for i < 2000 {
+		let idx = i * 7919 % 2000
+		_ = zs.Add("m-" + idx.ToString(), idx as F64, false, false, false, false)
+		i += 1
+	}
+	t.Equal(zs.Len(), 2000, "ZSet 2000 elements")
+	match zs.Rank("m-0") {
+		.Some(r) => t.Equal(r, 0, "m-0 rank 0")
+		.None => t.Fail("m-0 missing")
+	}
+	match zs.Rank("m-1234") {
+		.Some(r) => t.Equal(r, 1234, "m-1234 rank 1234")
+		.None => t.Fail("m-1234 missing")
+	}
+	match zs.RevRank("m-1999") {
+		.Some(r) => t.Equal(r, 0, "m-1999 revrank 0")
+		.None => t.Fail("m-1999 missing")
+	}
+	let slice = zs.Range(500, 509, false)
+	t.Equal(slice.Len(), 10, "ZRANGE 10 items")
+	t.Equal(slice[0].member, "m-500", "ZRANGE start exact")
+	t.Equal(slice[9].member, "m-509", "ZRANGE end exact")
+	t.Equal(zs.CountByScore(100.0, false, 199.0, false), 100, "ZCOUNT [100, 199]")
+	let popped = zs.PopMax(2)
+	t.Equal(popped.Len(), 2, "ZPOPMAX 2")
+	t.Equal(popped[0].member, "m-1999", "highest popped first")
+	t.Equal(zs.Len(), 1998, "len after ZPOPMAX")
+
+	// 6. Bounded LRU eviction (`maxKeys = 32`)
+	let bounded = RedisStore.New(StoreConfig{ maxKeys: 32; maxMemoryBytes: 0 })
+	var k: I64 = 0
+	for k < 100 {
+		_ = bounded.Execute(["SET", "lru-" + k.ToString(), "val"], now + k)
+		k += 1
+	}
+	let st = bounded.Stats()
+	t.Assert(st.0 <= 32, "LRU store key count must stay <= 32, got " + st.0.ToString())
+	t.Assert(st.1 >= 68, "LRU evictions must be >= 68, got " + st.1.ToString())
+}
+
+@Test
+pub fun TestWatchMultiExecConcurrentConflictAndPersistence(t: ^testing.Test) {
+	// 1. Concurrent WATCH/MULTI/EXEC race (--race clean): 8 workers race on `counter`,
+	// exactly 1 wins the optimistic lock and 7 get Null (aborted)!
+	let store = RedisStore.New(StoreConfig.Default())
+	let now = NowMillis()
+	_ = store.Execute(["SET", "counter", "0"], now)
+
+	let wins = box atomic.I64.New(0)
+	let aborts = box atomic.I64.New(0)
+	let done = box atomic.I64.New(0)
+	let go = box atomic.Bool.New(false)
+	let workers: I64 = 8
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		_ = spawn {
+			let tx = TxSession.New()
+			tx.Watch(store, ["counter"])
+			for !(*go).Load() {
+				time.SleepMillis(1)
+			}
+			let res = store.ExecMulti(tx.watched, [["SET", "counter", "win-" + wid.ToString()]], NowMillis())
+			match res.0 {
+				.Array(_) => _ = (*wins).FetchAdd(1)
+				.Null => _ = (*aborts).FetchAdd(1)
+				_ => {}
+			}
+			_ = (*done).FetchAdd(1)
+		}
+		w += 1
+	}
+	time.SleepMillis(15)
+	(*go).Store(true)
+	for (*done).Load() < workers {
+		time.SleepMillis(2)
+	}
+	t.Equal((*wins).Load(), 1, "WATCH/MULTI/EXEC must allow exactly 1 winner out of 8 racing watchers")
+	t.Equal((*aborts).Load(), 7, "7 concurrent watchers must be aborted with Null")
+
+	// 2. LZ4 + CRC32C RDB roundtrip & 1-bit tamper detection!
+	let s1 = RedisStore.New(StoreConfig.Default())
+	_ = s1.Execute(["SET", "alpha", "hello-rdb"], now)
+	_ = s1.Execute(["HSET", "hash1", "a", "1", "b", "2"], now)
+	_ = s1.Execute(["RPUSH", "list1", "x", "y"], now)
+	_ = s1.Execute(["SADD", "set1", "m1", "m2"], now)
+	_ = s1.Execute(["ZADD", "z1", "10.5", "p1", "20.5", "p2"], now)
+	let rdb = EncodeRdbBytes(s1, now)
+
+	let s2 = RedisStore.New(StoreConfig.Default())
+	match DecodeRdbBytes(s2, rdb.AsSlice(), now) {
+		.Ok(n) => t.Equal(n, 5, "restored 5 keys from LZ4+CRC32C RDB")
+		.Err(e) => t.Fail("RDB restore failed: " + e.ToString())
+	}
+	match s2.Execute(["GET", "alpha"], now).0 {
+		.Bulk(v) => t.Equal(v, "hello-rdb", "restored string value")
+		_ => t.Fail("missing restored alpha")
+	}
+	match s2.Execute(["ZSCORE", "z1", "p2"], now).0 {
+		.Double(f) => t.Assert(f == 20.5, "restored zset score")
+		_ => t.Fail("missing restored z1")
+	}
+	// Flip 1 bit inside compressed RDB payload -> MUST reject!
+	rdb[rdb.Len() - 3] = rdb[rdb.Len() - 3] ^ 0x01u8
+	match DecodeRdbBytes(s2, rdb.AsSlice(), now) {
+		.Ok(_) => t.Fail("1-bit tampered RDB must be rejected")
+		.Err(e) => t.Assert(e.ToString().Contains("CRC32C"), "expected CRC32C mismatch error: " + e.ToString())
+	}
+
+	// 3. AOF torn-tail crash recovery!
+	let dir = "/tmp/lin-redis-aof-test-" + now.ToString()
+	_ = fs.EnsureDir(dir)
+	let aofPath = dir + "/appendonly.aof"
+	defer {
+		_ = fs.Remove(aofPath)
+		_ = fs.Remove(dir)
+	}
+	let aof = AofManager.New(aofPath, true)
+	aof.AppendCommand(["SET", "survive", "yes"])
+	aof.AppendCommand(["INCR", "hits"])
+	// Append a simulated mid-write torn command tail!
+	AppendBytesToFile(aofPath, "*3\r\n$3\r\nSET\r\n$4\r\ntorn\r\n$10\r\nhalf".Bytes())
+
+	let s3 = RedisStore.New(StoreConfig.Default())
+	match aof.ReplayAndTruncate(s3, now) {
+		.Ok(pair) => {
+			t.Equal(pair.0, 2, "2 intact AOF commands replayed")
+			t.Assert(pair.1 > 0, "torn AOF tail must be truncated")
+		}
+		.Err(e) => t.Fail("AOF replay failed: " + e.ToString())
+	}
+	match s3.Execute(["GET", "survive"], now).0 {
+		.Bulk(v) => t.Equal(v, "yes", "AOF key survived")
+		_ => t.Fail("missing AOF key")
+	}
+}
+
+@Test
+pub fun TestServerAuthRateLimitPipelineHello3AndPubSubTcp(t: ^testing.Test) {
+	// 1. Constant-time AUTH verifier & per-IP rate limiter.
+	t.Assert(VerifyAuthPassword("TopSecret!99", "TopSecret!99"), "matching password")
+	t.Assert(!VerifyAuthPassword("TopSecret!98", "TopSecret!99"), "wrong password same len")
+	t.Assert(!VerifyAuthPassword("short", "TopSecret!99"), "wrong password diff len")
+	let lim = AuthRateLimiter.New()
+	var f: I64 = 0
+	for f < MAX_AUTH_FAILS_PER_WINDOW {
+		lim.RecordFailure("10.0.0.5", 5000)
+		f += 1
+	}
+	t.Assert(lim.IsBlocked("10.0.0.5", 6000), "IP must be rate-limited after 10 failures")
+	t.Assert(!lim.IsBlocked("10.0.0.5", 20000), "IP unblocks after window expires")
+
+	// 2. Live TCP server with requirepass + HELLO 3 + Pipeline + Real-Time PUB/SUB!
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.requirePass = "RedisPass#2026"
+	let srv = match RedisServer.Bind(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+
+	// Subscriber connection: AUTH + HELLO 3 + SUBSCRIBE news
+	var subConn = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer subConn.Close()
+	subConn.SetReadTimeout(time.Duration.FromMillis(3000))
+	_ = subConn.Write("HELLO 3 AUTH default RedisPass#2026\r\nSUBSCRIBE news\r\n".Bytes())
+	let subInit = List[U8].WithCapacity(512)
+	_ = subConn.Read(subInit, 4096)
+	let subInitTxt = String.FromBytes(subInit.AsSlice())
+	t.Assert(
+		subInitTxt.Contains("%6\r\n") && subInitTxt.Contains("lin-redis"),
+		"HELLO 3 must return RESP3 map: " + subInitTxt,
+	)
+
+	// Publisher connection: unauthed rejected -> AUTH -> pipelined SET/GET/PUBLISH
+	var pubConn = match net.TcpStream.Connect(addr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer pubConn.Close()
+	pubConn.SetReadTimeout(time.Duration.FromMillis(3000))
+	_ = pubConn.Write("PING\r\n".Bytes())
+	let noAuthBuf = List[U8].WithCapacity(128)
+	_ = pubConn.Read(noAuthBuf, 1024)
+	t.Assert(String.FromBytes(noAuthBuf.AsSlice()).Contains("NOAUTH"), "unauthed command must receive NOAUTH")
+
+	_ = pubConn.Write("AUTH RedisPass#2026\r\nSET p1 v1\r\nGET p1\r\nPUBLISH news hello-pubsub\r\n".Bytes())
+	let pubResp = List[U8].WithCapacity(256)
+	_ = pubConn.Read(pubResp, 4096)
+	let pubTxt = String.FromBytes(pubResp.AsSlice())
+	t.Assert(
+		pubTxt.Contains("+OK\r\n") && pubTxt.Contains("$2\r\nv1\r\n") && pubTxt.Contains(":1\r\n"),
+		"pipelined AUTH/SET/GET/PUBLISH: " + pubTxt,
+	)
+
+	// Verify subscriber received real-time RESP3 Push frame `>3\r\n$7\r\nmessage\r\n...`!
+	let pushBuf = List[U8].WithCapacity(256)
+	if !subInitTxt.Contains("hello-pubsub") {
+		_ = subConn.Read(pushBuf, 4096)
+	}
+	let combinedSub = subInitTxt + String.FromBytes(pushBuf.AsSlice())
+	t.Assert(
+		combinedSub.Contains(">3\r\n") && combinedSub.Contains("hello-pubsub"),
+		"subscriber must receive RESP3 push message: " + combinedSub,
+	)
+}
