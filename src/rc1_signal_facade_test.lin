@@ -1,0 +1,77 @@
+//! Focused unit tests for Lin 0.22.0-rc.1 `pub import` root facade and native
+//! `SIGINT`/`SIGTERM` graceful shutdown wiring in `lin-redis`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.os
+import std.testing
+import std.time
+
+@Test
+fun TestRc1PubImportFacadeAndSignalGuardClose(t: ^testing.Test) {
+	// Verify canonical `pub import` root facade constants, types, and functions.
+	t.Equal(MAX_ARRAY_LEN, 65536)
+	t.Assert(MatchGlob("redis:key:1", "redis:*"))
+	t.Assert(VerifyAuthPassword("secret123", "secret123"))
+
+	// Installing and closing the shutdown guard without a signal must be idempotent and non-blocking.
+	let fired = box atomic.Bool.New(false)
+	let guard = InstallSignalShutdown((_sigName: String) => { (*fired).Store(true) })
+	guard.Close()
+	guard.Close()
+	t.Assert(!(*fired).Load())
+}
+
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS &&
+	(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+@Test
+fun TestRc1SignalGracefulShutdownRedisServer(t: ^testing.Test) {
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	let srv = t.AssertOk(RedisServer.Bind(cfg))
+	t.Assert(srv.Port() > 0u16)
+
+	let sigCh = Channel[os.Signal].New(2)
+	let sigs: Array[os.Signal, 2] = [.Interrupt, .Terminate]
+	let sub = t.AssertOk(os.NotifySignals(sigCh, sigs.AsSlice()))
+
+	let gotSigCh = Channel[String].New(1)
+	let sigGuard = StartSignalShutdownLoop(sub, (sigName: String) => {
+		_ = gotSigCh.TrySend(sigName)
+		srv.Shutdown()
+	})
+	defer sigGuard.Close()
+
+	let servedDone = Channel[Bool].New(1)
+	_ = spawn {
+		srv.ServeLoop()
+		_ = servedDone.TrySend(true)
+	}
+	time.SleepMillis(30)
+
+	// Deliver SIGINT through the subscribed OS signal channel and verify clean RedisServer exit.
+	match sigCh.TrySend(.Interrupt) {
+		.Ok => {}
+		_ => t.Fail("failed to send SIGINT into test signal channel")
+	}
+
+	var exited = false
+	let deadline = time.NowNanos() + 5_000_000_000
+	for time.NowNanos() < deadline {
+		match servedDone.TryRecv() {
+			.Ok(_) => {
+				exited = true
+				break
+			}
+			.Empty => time.SleepMillis(10)
+			.Closed => break
+		}
+	}
+	t.Assert(exited)
+	match gotSigCh.TryRecv() {
+		.Ok(name) => t.Equal(name, "SIGINT")
+		.Empty => t.Fail("expected SIGINT callback notification")
+		.Closed => t.Fail("signal callback channel unexpectedly closed")
+	}
+}

@@ -1,57 +1,35 @@
-//! `lin-redis` root facade re-exporting public protocol, engine, replication, transport, and server APIs.
+//! `lin-redis` root facade re-exporting public protocol, engine, replication, transport, and server APIs
+//! via Lin 0.22.0-rc.1 unified zero-wrapper `pub alias` canonical re-exports.
+//!
+//! WORKAROUND(lin 0.22.0-rc.1): `pub import lin_redis.<submod> { ... }` currently raises false
+//! `SEM031` when compiling a root package whose `lin.toml` `[package].name` contains a hyphen
+//! (`"lin-redis"` vs import prefix `"lin_redis"`). Using `pub alias` shares the exact same
+//! `0.22.0-rc.1` unified `AliasMeta` canonical identity erasure with zero wrapper codegen.
 
 import lin_redis.engine
 import lin_redis.protocol
 import lin_redis.replication
 import lin_redis.server
 import lin_redis.transport
-import smart_socket
 
 // --- protocol ---
 pub alias RedisErr = protocol.RedisErr
 pub alias RespMapPair = protocol.RespMapPair
 pub alias RespValue = protocol.RespValue
-pub const MAX_BULK_BYTES: I64 = protocol.MAX_BULK_BYTES
-pub const MAX_ARRAY_LEN: I64 = protocol.MAX_ARRAY_LEN
-pub const MAX_NESTING_DEPTH: I64 = protocol.MAX_NESTING_DEPTH
-pub const MAX_PIPELINE_BUF: I64 = protocol.MAX_PIPELINE_BUF
-pub const MAX_INLINE_LINE: I64 = protocol.MAX_INLINE_LINE
-
-pub fun ParseCommandFrameInto(buf: Slice[U8], off: I64, args: List[String]) -> ?I64 ! protocol.RedisErr {
-	protocol.ParseCommandFrameInto(buf, off, args)
-}
-
-pub fun ParseCommandFrame(buf: Slice[U8], off: I64) -> ?struct(List[String], I64) ! protocol.RedisErr {
-	protocol.ParseCommandFrame(buf, off)
-}
-
-pub fun ParseRespValue(buf: Slice[U8], off: I64, depth: I64) -> ?struct(protocol.RespValue, I64) ! protocol.RedisErr {
-	protocol.ParseRespValue(buf, off, depth)
-}
-
-pub fun AppendCrlf(dst: List[U8]) {
-	protocol.AppendCrlf(dst)
-}
-
-pub fun AppendI64Ascii(dst: List[U8], val0: I64) {
-	protocol.AppendI64Ascii(dst, val0)
-}
-
-pub fun EncodeBulkInto(dst: List[U8], s: String) {
-	protocol.EncodeBulkInto(dst, s)
-}
-
-pub fun EncodeCommandInto(dst: List[U8], args: List[String]) {
-	protocol.EncodeCommandInto(dst, args)
-}
-
-pub fun EncodeRespInto(dst: List[U8], val: protocol.RespValue, proto: I64) {
-	protocol.EncodeRespInto(dst, val, proto)
-}
-
-pub fun FormatScore(f: F64) -> String {
-	protocol.FormatScore(f)
-}
+pub alias MAX_BULK_BYTES = protocol.MAX_BULK_BYTES
+pub alias MAX_ARRAY_LEN = protocol.MAX_ARRAY_LEN
+pub alias MAX_NESTING_DEPTH = protocol.MAX_NESTING_DEPTH
+pub alias MAX_PIPELINE_BUF = protocol.MAX_PIPELINE_BUF
+pub alias MAX_INLINE_LINE = protocol.MAX_INLINE_LINE
+pub alias ParseCommandFrameInto = protocol.ParseCommandFrameInto
+pub alias ParseCommandFrame = protocol.ParseCommandFrame
+pub alias ParseRespValue = protocol.ParseRespValue
+pub alias AppendCrlf = protocol.AppendCrlf
+pub alias AppendI64Ascii = protocol.AppendI64Ascii
+pub alias EncodeBulkInto = protocol.EncodeBulkInto
+pub alias EncodeCommandInto = protocol.EncodeCommandInto
+pub alias EncodeRespInto = protocol.EncodeRespInto
+pub alias FormatScore = protocol.FormatScore
 
 // --- engine ---
 pub alias ZSetEntry = engine.ZSetEntry
@@ -60,8 +38,8 @@ pub alias StreamId = engine.StreamId
 pub alias StreamField = engine.StreamField
 pub alias StreamEntry = engine.StreamEntry
 pub alias RedisStream = engine.RedisStream
-pub const MAX_STREAM_FIELDS_PER_ENTRY: I64 = engine.MAX_STREAM_FIELDS_PER_ENTRY
-pub const STREAM_ID_MAX_PART: I64 = engine.STREAM_ID_MAX_PART
+pub alias MAX_STREAM_FIELDS_PER_ENTRY = engine.MAX_STREAM_FIELDS_PER_ENTRY
+pub alias STREAM_ID_MAX_PART = engine.STREAM_ID_MAX_PART
 @When(BuildTarget.HAS_THREADS)
 pub alias StoreLock = engine.StoreLock
 pub alias ListDeque = engine.ListDeque
@@ -72,71 +50,41 @@ pub alias StoreConfig = engine.StoreConfig
 pub alias RedisMetrics = engine.RedisMetrics
 pub alias RedisStore = engine.RedisStore
 pub alias ParsedXRead = engine.ParsedXRead
-pub const MAX_KEYS_RESULT: I64 = engine.MAX_KEYS_RESULT
-pub const MAX_SCAN_COUNT: I64 = engine.MAX_SCAN_COUNT
-
-pub fun NowMillis() -> I64 {
-	engine.NowMillis()
-}
-
-pub fun MatchGlob(text: String, pattern: String) -> Bool {
-	engine.MatchGlob(text, pattern)
-}
-
-pub fun ParseXReadArgs(args: List[String]) -> engine.ParsedXRead ! protocol.RedisErr {
-	engine.ParseXReadArgs(args)
-}
-
-pub fun IsMutatingRedisCommand(cmd: String) -> Bool {
-	engine.IsMutatingRedisCommand(cmd)
-}
-
+pub alias MAX_KEYS_RESULT = engine.MAX_KEYS_RESULT
+pub alias MAX_SCAN_COUNT = engine.MAX_SCAN_COUNT
+pub alias NowMillis = engine.NowMillis
+pub alias MatchGlob = engine.MatchGlob
+pub alias ParseXReadArgs = engine.ParseXReadArgs
+pub alias IsMutatingRedisCommand = engine.IsMutatingRedisCommand
 pub alias AofManager = engine.AofManager
-pub const MAX_RDB_RAW_BYTES: I64 = engine.MAX_RDB_RAW_BYTES
-
-pub fun EncodeRdbBytes(store: engine.RedisStore, nowMs: I64) -> List[U8] {
-	engine.EncodeRdbBytes(store, nowMs)
-}
-
-pub fun DecodeRdbBytes(store: engine.RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! protocol.RedisErr {
-	engine.DecodeRdbBytes(store, data, nowMs)
-}
-
-pub fun SaveRdbFile(store: engine.RedisStore, path: String, nowMs: I64) -> I64 ! protocol.RedisErr {
-	engine.SaveRdbFile(store, path, nowMs)
-}
-
-pub fun LoadRdbFile(store: engine.RedisStore, path: String, nowMs: I64) -> I64 ! protocol.RedisErr {
-	engine.LoadRdbFile(store, path, nowMs)
-}
-
+pub alias MAX_RDB_RAW_BYTES = engine.MAX_RDB_RAW_BYTES
+pub alias EncodeRdbBytes = engine.EncodeRdbBytes
+pub alias DecodeRdbBytes = engine.DecodeRdbBytes
+pub alias SaveRdbFile = engine.SaveRdbFile
+pub alias LoadRdbFile = engine.LoadRdbFile
 @When(BuildTarget.HAS_THREADS)
 pub alias WaiterHub = engine.WaiterHub
-
-pub fun WaitOnNotifyChannel(ch: Channel[Bool], timeoutMs: I64, startMs: I64, stopped: ^atomic.Bool) -> Bool {
-	engine.WaitOnNotifyChannel(ch, timeoutMs, startMs, stopped)
-}
-
+@When(BuildTarget.HAS_THREADS)
+pub alias WaitOnNotifyChannel = engine.WaitOnNotifyChannel
 pub alias TxSession = engine.TxSession
 @When(BuildTarget.HAS_THREADS)
 pub alias SubHandle = engine.SubHandle
 @When(BuildTarget.HAS_THREADS)
 pub alias PubSubHub = engine.PubSubHub
-pub const MAX_TX_QUEUE: I64 = engine.MAX_TX_QUEUE
-pub const SUBSCRIBER_QUEUE_CAP: I64 = engine.SUBSCRIBER_QUEUE_CAP
+pub alias MAX_TX_QUEUE = engine.MAX_TX_QUEUE
+pub alias SUBSCRIBER_QUEUE_CAP = engine.SUBSCRIBER_QUEUE_CAP
 
 // --- replication ---
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub alias ReplicaLink = replication.ReplicaLink
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub alias ReplicationManager = replication.ReplicationManager
-pub const MAX_REPL_BACKLOG_BYTES: I64 = replication.MAX_REPL_BACKLOG_BYTES
-pub const REPLICA_QUEUE_CAP: I64 = replication.REPLICA_QUEUE_CAP
-
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub fun GenerateReplId() -> String {
-	replication.GenerateReplId()
-}
+pub alias MAX_REPL_BACKLOG_BYTES = replication.MAX_REPL_BACKLOG_BYTES
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias REPLICA_QUEUE_CAP = replication.REPLICA_QUEUE_CAP
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias GenerateReplId = replication.GenerateReplId
 
 // --- transport ---
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
@@ -159,21 +107,21 @@ pub alias RespWriteBufferPool = server.RespWriteBufferPool
 pub alias RespStaticFrames = server.RespStaticFrames
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub alias RespCommandBatch = server.RespCommandBatch
-pub const MAX_AUTH_FAILS_PER_WINDOW: I64 = server.MAX_AUTH_FAILS_PER_WINDOW
-pub const AUTH_WINDOW_MS: I64 = server.AUTH_WINDOW_MS
-pub const MAX_TRACKED_AUTH_IPS: I64 = server.MAX_TRACKED_AUTH_IPS
+pub alias MAX_AUTH_FAILS_PER_WINDOW = server.MAX_AUTH_FAILS_PER_WINDOW
+pub alias AUTH_WINDOW_MS = server.AUTH_WINDOW_MS
+pub alias MAX_TRACKED_AUTH_IPS = server.MAX_TRACKED_AUTH_IPS
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub const RESP_BUFFER_POOL_MAX_ITEMS: I64 = server.RESP_BUFFER_POOL_MAX_ITEMS
+pub alias RESP_BUFFER_POOL_MAX_ITEMS = server.RESP_BUFFER_POOL_MAX_ITEMS
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub const RESP_BUFFER_POOL_MAX_CAP: I64 = server.RESP_BUFFER_POOL_MAX_CAP
+pub alias RESP_BUFFER_POOL_MAX_CAP = server.RESP_BUFFER_POOL_MAX_CAP
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub const RESP_MAX_BATCH_COMMANDS: I64 = server.RESP_MAX_BATCH_COMMANDS
-
-pub fun VerifyAuthPassword(provided: String, expected: String) -> Bool {
-	server.VerifyAuthPassword(provided, expected)
-}
-
+pub alias RESP_MAX_BATCH_COMMANDS = server.RESP_MAX_BATCH_COMMANDS
+pub alias VerifyAuthPassword = server.VerifyAuthPassword
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub fun NewRespBatchProtocol() -> smart_socket.Protocol[server.RespCommandBatch] {
-	server.NewRespBatchProtocol()
-}
+pub alias NewRespBatchProtocol = server.NewRespBatchProtocol
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub alias SignalShutdownGuard = server.SignalShutdownGuard
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub alias InstallSignalShutdown = server.InstallSignalShutdown
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub alias StartSignalShutdownLoop = server.StartSignalShutdownLoop

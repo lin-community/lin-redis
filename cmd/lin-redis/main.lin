@@ -140,6 +140,11 @@ pub fun Main() -> I64 {
 			return 1
 		}
 	}
+	let sigGuard = lin_redis.InstallSignalShutdown((sigName: String) => {
+		Println("lin-redis: received " + sigName + ", shutting down gracefully...")
+		srv.Shutdown()
+	})
+	defer sigGuard.Close()
 	let authMode = if cfg.requirePass.Len() > 0 {
 		"requirepass"
 	} else {
