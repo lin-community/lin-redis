@@ -5,6 +5,7 @@ import lin_redis.protocol
 import lin_redis.replication
 import lin_redis.server
 import lin_redis.transport
+import smart_socket
 
 // --- protocol ---
 pub type RedisErr = protocol.RedisErr
@@ -61,7 +62,6 @@ pub type StreamEntry = engine.StreamEntry
 pub type RedisStream = engine.RedisStream
 pub const MAX_STREAM_FIELDS_PER_ENTRY: I64 = engine.MAX_STREAM_FIELDS_PER_ENTRY
 pub const STREAM_ID_MAX_PART: I64 = engine.STREAM_ID_MAX_PART
-pub type StoreLock = engine.StoreLock
 pub type StoreLock = engine.StoreLock
 pub type ListDeque = engine.ListDeque
 pub type EntryValue = engine.EntryValue
@@ -138,6 +138,8 @@ pub fun GenerateReplId() -> String {
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub type RedisTlsConfig = transport.RedisTlsConfig
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type RedisReplTlsConfig = transport.RedisReplTlsConfig
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub type RedisConn = transport.RedisConn
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub type RedisObservability = transport.RedisObservability
@@ -146,10 +148,27 @@ pub type RedisObservability = transport.RedisObservability
 pub type AuthRateLimiter = server.AuthRateLimiter
 pub type ServerConfig = server.ServerConfig
 pub type RedisServer = server.RedisServer
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type RespWriteBufferPool = server.RespWriteBufferPool
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type RespStaticFrames = server.RespStaticFrames
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type RespCommandBatch = server.RespCommandBatch
 pub const MAX_AUTH_FAILS_PER_WINDOW: I64 = server.MAX_AUTH_FAILS_PER_WINDOW
 pub const AUTH_WINDOW_MS: I64 = server.AUTH_WINDOW_MS
 pub const MAX_TRACKED_AUTH_IPS: I64 = server.MAX_TRACKED_AUTH_IPS
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub const RESP_BUFFER_POOL_MAX_ITEMS: I64 = server.RESP_BUFFER_POOL_MAX_ITEMS
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub const RESP_BUFFER_POOL_MAX_CAP: I64 = server.RESP_BUFFER_POOL_MAX_CAP
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub const RESP_MAX_BATCH_COMMANDS: I64 = server.RESP_MAX_BATCH_COMMANDS
 
 pub fun VerifyAuthPassword(provided: String, expected: String) -> Bool {
 	server.VerifyAuthPassword(provided, expected)
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun NewRespBatchProtocol() -> smart_socket.Protocol[server.RespCommandBatch] {
+	server.NewRespBatchProtocol()
 }

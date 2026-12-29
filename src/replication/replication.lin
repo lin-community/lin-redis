@@ -7,6 +7,7 @@
 import lin_redis.engine
 import lin_redis.protocol
 import core.atomic
+import smart_socket
 import std.rand
 import std.strings
 
@@ -48,6 +49,7 @@ pub struct ReplicaLink {
 	pub peerIp: String
 	pub listenPort: I64
 	pub inbox: Channel[List[U8]]
+	pub session: ?smart_socket.Session
 	pub ackOffset: ^atomic.I64
 	pub lastAckMs: ^atomic.I64
 	pub closed: ^atomic.Bool
@@ -60,6 +62,26 @@ def ReplicaLink {
 			peerIp: peerIp
 			listenPort: listenPort
 			inbox: Channel[List[U8]].New(REPLICA_QUEUE_CAP)
+			session: .None
+			ackOffset: box atomic.I64.New(startOffset)
+			lastAckMs: box atomic.I64.New(engine.NowMillis())
+			closed: box atomic.Bool.New(false)
+		}
+	}
+
+	pub fun NewWithSession(
+		id: I64,
+		peerIp: String,
+		listenPort: I64,
+		startOffset: I64,
+		sess: smart_socket.Session,
+	) -> ReplicaLink {
+		ReplicaLink{
+			id: id
+			peerIp: peerIp
+			listenPort: listenPort
+			inbox: Channel[List[U8]].New(1)
+			session: .Some(sess)
 			ackOffset: box atomic.I64.New(startOffset)
 			lastAckMs: box atomic.I64.New(engine.NowMillis())
 			closed: box atomic.Bool.New(false)
@@ -95,6 +117,8 @@ pub struct ReplicationManager {
 	internal hasReplicasFlag: ^atomic.Bool
 	internal backlogActiveFlag: ^atomic.Bool
 	internal fastOffset: ^atomic.I64
+	internal failoverEpoch: ^atomic.I64
+	internal droppedSlowReplicas: ^atomic.I64
 }
 
 def ReplicationManager {
@@ -123,7 +147,23 @@ def ReplicationManager {
 			hasReplicasFlag: box atomic.Bool.New(false)
 			backlogActiveFlag: box atomic.Bool.New(false)
 			fastOffset: box atomic.I64.New(0)
+			failoverEpoch: box atomic.I64.New(0)
+			droppedSlowReplicas: box atomic.I64.New(0)
 		}
+	}
+
+	pub fun Epoch(self) -> I64 {
+		(*self.failoverEpoch).Load()
+	}
+
+	pub fun DroppedSlowReplicas(self) -> I64 {
+		(*self.droppedSlowReplicas).Load()
+	}
+
+	pub fun MasterLinkStatus(self) -> String {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.inner).masterLinkStatus
 	}
 
 	pub fun Role(self) -> String {
@@ -283,17 +323,32 @@ def ReplicationManager {
 		if !(*self.hasReplicasFlag).Load() {
 			return
 		}
+		// Encode once into immutable SharedBytes for zero-copy fanout across smart-socket sessions.
+		let shared = smart_socket.SharedBytes.FromSlice(wire)
 		let ids = (*st).replicas.Keys()
 		var i: I64 = 0
 		for i < ids.Len() {
 			if let .Some(rp) = (*st).replicas.Get(ids[i]) {
 				if !(*(*rp).closed).Load() {
-					let cp = List[U8].WithCapacity(wLen)
-					cp.AppendSlice(wire)
-					if (*rp).inbox.TrySend(cp) != .Ok {
-						// Slow replica overflowed bounded queue -> mark closed to force resync
-						(*(*rp).closed).Store(true)
-						(*rp).inbox.Close()
+					match (*rp).session {
+						.Some(sess) => {
+							if sess.WriteShared(shared).IsErr() {
+								// Slow replica hit bounded WriteBuffer backpressure -> disconnect to protect primary!
+								(*(*rp).closed).Store(true)
+								_ = (*self.droppedSlowReplicas).FetchAdd(1)
+								sess.Close(true)
+							}
+						}
+						.None => {
+							let cp = List[U8].WithCapacity(wLen)
+							cp.AppendSlice(wire)
+							if (*rp).inbox.TrySend(cp) != .Ok {
+								// Slow replica overflowed bounded queue -> mark closed to force resync
+								(*(*rp).closed).Store(true)
+								_ = (*self.droppedSlowReplicas).FetchAdd(1)
+								(*rp).inbox.Close()
+							}
+						}
 					}
 				}
 			}
@@ -310,6 +365,30 @@ def ReplicationManager {
 		peerIp: String,
 		listenPort: I64,
 	) -> struct(Bool, String, I64, List[U8], ^ReplicaLink) {
+		self.RegisterPsyncInner(reqReplId, reqOffset, peerIp, listenPort, .None)
+	}
+
+	/// Registers a `smart-socket` `Session`-backed replica for zero-copy `SharedBytes` fanout
+	/// with automatic slow-replica output buffer backpressure protection.
+	pub fun RegisterPsyncSession(
+		self,
+		reqReplId: String,
+		reqOffset: I64,
+		peerIp: String,
+		listenPort: I64,
+		sess: smart_socket.Session,
+	) -> struct(Bool, String, I64, List[U8], ^ReplicaLink) {
+		self.RegisterPsyncInner(reqReplId, reqOffset, peerIp, listenPort, .Some(sess))
+	}
+
+	internal fun RegisterPsyncInner(
+		self,
+		reqReplId: String,
+		reqOffset: I64,
+		peerIp: String,
+		listenPort: I64,
+		sessOpt: ?smart_socket.Session,
+	) -> struct(Bool, String, I64, List[U8], ^ReplicaLink) {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		let st = self.inner
@@ -317,7 +396,10 @@ def ReplicationManager {
 		(*st).masterReplOffset = curOff
 		let id = (*st).nextReplicaId
 		(*st).nextReplicaId += 1
-		let link = box ReplicaLink.New(id, peerIp, listenPort, curOff)
+		let link = match sessOpt {
+			.Some(s) => box ReplicaLink.NewWithSession(id, peerIp, listenPort, curOff, s)
+			.None => box ReplicaLink.New(id, peerIp, listenPort, curOff)
+		}
 		(*st).replicas.Set(id, link)
 		(*self.hasReplicasFlag).Store(true)
 		(*self.backlogActiveFlag).Store(true)
@@ -403,6 +485,7 @@ def ReplicationManager {
 		(*self.isMasterFlag).Store(true)
 		(*self.readOnlyReplicaFlag).Store(false)
 		(*self.backlogActiveFlag).Store(false)
+		_ = (*self.failoverEpoch).FetchAdd(1)
 	}
 
 	pub fun SetReplicaSyncState(self, linkStatus: String, replId: String, offset: I64) {
@@ -440,6 +523,9 @@ def ReplicationManager {
 			if let .Some(rp) = (*st).replicas.Get(ids[i]) {
 				(*(*rp).closed).Store(true)
 				(*rp).inbox.Close()
+				if let .Some(sess) = (*rp).session {
+					sess.Close(true)
+				}
 			}
 			i += 1
 		}

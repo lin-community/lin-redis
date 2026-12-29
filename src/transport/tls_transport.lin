@@ -5,7 +5,9 @@
 
 import lin_redis.protocol
 import otel
+import smart_socket
 import std.net
+import std.strings
 import std.time
 import tls
 
@@ -58,6 +60,100 @@ def RedisTlsConfig {
 		}
 		cfg.alpnProtocols = self.alpnProtocols
 		.Ok(cfg)
+	}
+}
+
+/// Validated TLS 1.3 (+ optional mTLS) client configuration for inter-node primary-replica
+/// `PSYNC` / `REPLICAOF` replication links via community `tls 0.5.0`.
+pub struct RedisReplTlsConfig {
+	pub enabled: Bool = false
+	pub serverName: String = ""
+	pub rootCaPem: String = ""
+	pub clientCertPem: String = ""
+	pub clientKeyPem: String = ""
+	pub insecureSkipVerify: Bool = false
+	pub alpnProtocols: List[String] = ["redis"]
+}
+
+def RedisReplTlsConfig {
+	pub fun Disabled() -> RedisReplTlsConfig {
+		RedisReplTlsConfig{}
+	}
+
+	/// Validates replication TLS client credentials fail-closed before connecting to primary.
+	pub fun BuildValidatedClientConfig(self, fallbackHost: String) -> tls.TlsClientConfig ! protocol.RedisErr {
+		if !self.enabled {
+			return .Err(protocol.RedisErr.New("ERR", "replication TLS is not enabled"))
+		}
+		var cfg = tls.TlsClientConfig.Default()
+		cfg.serverName = if self.serverName.Len() > 0 {
+			self.serverName
+		} else {
+			fallbackHost
+		}
+		cfg.alpnProtocols = self.alpnProtocols
+		cfg.insecureSkipVerify = self.insecureSkipVerify
+		if self.rootCaPem.Len() > 0 {
+			if let .Err(e) = cfg.AddRootCaPem(self.rootCaPem) {
+				return .Err(protocol.RedisErr.New("ERR", "invalid replication TLS rootCaPem: " + e))
+			}
+		} else if !self.insecureSkipVerify {
+			return .Err(protocol.RedisErr.New("ERR", "replication TLS requires rootCaPem (or explicit insecureSkipVerify)"))
+		}
+		if self.clientCertPem.Len() > 0 || self.clientKeyPem.Len() > 0 {
+			if self.clientCertPem.Len() == 0 || self.clientKeyPem.Len() == 0 {
+				return .Err(protocol.RedisErr.New("ERR", "replication mTLS requires both clientCertPem and clientKeyPem"))
+			}
+			let certs = match tls.ParseX509PemBundle(self.clientCertPem) {
+				.Ok(cs) => cs
+				.Err(e) => return .Err(protocol.RedisErr.New("ERR", "invalid replication clientCertPem: " + e))
+			}
+			if certs.Len() == 0 {
+				return .Err(protocol.RedisErr.New("ERR", "replication clientCertPem contains no certificates"))
+			}
+			cfg.clientCertPem = self.clientCertPem
+			cfg.clientKeyPem = self.clientKeyPem
+		}
+		.Ok(cfg)
+	}
+}
+
+fun IsTlsTimeoutMsg(msg: String) -> Bool {
+	let lo = msg.ToAsciiLower()
+	lo.Contains("timed out") || lo.Contains("timeout") || lo.Contains("would block") || lo.Contains("again")
+}
+
+/// Wraps a community `tls 0.5.0` `TlsStream` in a `smart_socket.CustomTransport` driven by
+/// `RunCustomSession`'s single-owner I/O loop (100% `--race` clean).
+pub fun BuildTlsCustomTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let tsBox = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxChunk) => {
+			match (*tsBox).ReadIo(dst, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock || IsTlsTimeoutMsg(e.message) {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Tls, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			match (*tsBox).WriteIo(data) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(smart_socket.SocketError.New(.Tls, e.message))
+			}
+		}
+		setReadTimeoutMs: (ms) => {
+			if ms > 0 {
+				(*tsBox).SetReadTimeout(time.Duration.FromMillis(ms))
+			} else {
+				(*tsBox).SetReadTimeout(time.Duration.Zero())
+			}
+		}
+		close: () => { (*tsBox).Close() }
 	}
 }
 
@@ -117,16 +213,11 @@ def RedisConn {
 			}
 			.Tls(s) => {
 				var st = s
-				let res = st.Read(maxBytes)
+				let res = st.ReadIo(dst, maxBytes)
 				*self = .Tls(st)
 				match res {
-					.Ok(chunk) => {
-						if chunk.Len() > 0 {
-							dst.AppendSlice(chunk.AsSlice())
-						}
-						.Ok(chunk.Len())
-					}
-					.Err(e) => .Err(e)
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(e.ToString())
 				}
 			}
 		}
@@ -142,11 +233,7 @@ def RedisConn {
 			}
 			.Tls(s) => {
 				var st = s
-				let buf = List[U8].WithCapacity(data.Len())
-				if data.Len() > 0 {
-					buf.AppendSlice(data)
-				}
-				let res = st.WriteAll(buf)
+				let res = st.WriteIo(data)
 				*self = .Tls(st)
 				res.IsOk()
 			}

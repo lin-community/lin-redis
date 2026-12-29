@@ -1,10 +1,10 @@
 [package]
 name = "lin-redis"
-version = "0.2.0"
+version = "0.3.0"
 lin = ">=0.22.0"
 entry = "src"
-description = "Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server with TLS 1.3/mTLS, SkipList ZSet, Streams, BLPOP/BRPOP, Master-Replica PSYNC replication, TTL/LRU eviction, WATCH/MULTI/EXEC, PUB/SUB, AOF, LZ4+CRC32C RDB, constant-time AUTH, Prometheus metrics, and OpenTelemetry tracing."
-description_zh = "纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能服务端：原生 TLS 1.3/mTLS、跳表 ZSet、Streams、BLPOP/BRPOP 阻塞队列、主从 PSYNC 复制、TTL/LRU 淘汰、WATCH/MULTI/EXEC、实时 PUB/SUB、AOF、LZ4+CRC32C RDB 快照、常数时间 AUTH、Prometheus 指标与 OpenTelemetry 链路追踪。"
+description = "Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server (v0.3) powered by smart-socket (Protocol, SharedBytes, pooled write batching, slow-client backpressure), TLS 1.3/mTLS listener & inter-node replication links, SkipList ZSet, Streams, BLPOP/BRPOP, Master-Replica PSYNC & REPLICAOF NO ONE failover, TTL/LRU eviction, WATCH/MULTI/EXEC, PUB/SUB, AOF, LZ4+CRC32C RDB, constant-time AUTH, Prometheus metrics, and OpenTelemetry tracing."
+description_zh = "纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能服务端（v0.3）：基于 smart-socket 统一长连接引擎（Protocol、SharedBytes、池化写批处理与慢客户端背压保护）、原生 TLS 1.3/mTLS 监听与节点间加密复制链路、跳表 ZSet、Streams、BLPOP/BRPOP 阻塞队列、主从 PSYNC 复制与 REPLICAOF NO ONE 故障切换、TTL/LRU 淘汰、WATCH/MULTI/EXEC、实时 PUB/SUB、AOF、LZ4+CRC32C RDB 快照、常数时间 AUTH、Prometheus 指标与 OpenTelemetry 链路追踪。"
 license = "Apache-2.0"
 
 [[bin]]
@@ -17,3 +17,4 @@ entry = "cmd/lin-redis"
 "lin-community/prometheus" = ">=0.2.1"
 "lin-community/tls" = ">=0.5.0"
 "lin-community/otel" = ">=0.2.1"
+smart_socket = { pkg = "lin-community/smart-socket", version = "^0.2.3" }
