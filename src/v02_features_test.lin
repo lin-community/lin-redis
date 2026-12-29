@@ -8,7 +8,6 @@
 
 import lin_redis.transport
 import otel
-import std.fs
 import std.net
 import std.strings
 import std.testing
@@ -180,10 +179,7 @@ pub fun TestV02StreamsCorePersistenceAndAdversarialBounds(t: ^testing.Test) {
 	}
 
 	// 3. AOF Rewrite & Replay restores Stream exact IDs & fields
-	let aofPath = "/tmp/lin_redis_v02_stream_" + NowMillis().ToString() + ".aof"
-	defer {
-		_ = fs.Remove(aofPath)
-	}
+	let aofPath = t.TempDir() + "/stream.aof"
 	let aof = AofManager.New(aofPath, true)
 	match aof.Rewrite(store2, now + 10) {
 		.Ok(_) => {}

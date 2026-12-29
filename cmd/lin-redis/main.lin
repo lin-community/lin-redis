@@ -1,4 +1,4 @@
-//! Standalone single-binary RESP2/RESP3 Redis-compatible server CLI for `lin-redis` (v0.3.1).
+//! Standalone single-binary RESP2/RESP3 Redis-compatible server CLI for `lin-redis` (v0.3.2).
 //!
 //! Usage:
 //!   lin-redis [--listen 127.0.0.1:6379] [--data /path/to/dir] [--requirepass secret]
@@ -172,7 +172,7 @@ pub fun Main() -> I64 {
 		"open"
 	}
 	let aofMode = if cfg.enableAof { "on" } else { "off" }
-	var msg = "lin-redis v0.3.1 listening on redis://" + cfg.listenAddr + " (port=" +
+	var msg = "lin-redis v0.3.2 listening on redis://" + cfg.listenAddr + " (port=" +
 		(srv.Port() as I64).ToString() + ", auth=" + authMode + ", aof=" + aofMode
 	if memRep.applied {
 		msg = msg + ", memlimit=" + memRep.limitBytes.ToString() + "B(" + memRep.source + ")"

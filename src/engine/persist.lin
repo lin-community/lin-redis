@@ -445,12 +445,18 @@ def AofManager {
 		var replayed: I64 = 0
 		var validEnd: I64 = 0
 		for pos < sl.Len() {
+			// AOF entries are strictly RESP multibulk arrays (`*<count>\r\n...`);
+			// never allow inline command fallback on a corrupt/torn tail!
+			if sl[pos] != b'*' {
+				break
+			}
 			match protocol.ParseCommandFrame(sl, pos) {
 				.Ok(.Some(pair)) => {
-					if pair.0.Len() > 0 {
-						_ = store.Execute(pair.0, nowMs)
-						replayed += 1
+					if pair.0.Len() == 0 {
+						break
 					}
+					_ = store.Execute(pair.0, nowMs)
+					replayed += 1
 					pos += pair.1
 					validEnd = pos
 				}
@@ -466,11 +472,17 @@ def AofManager {
 		}
 		let truncated = sl.Len() - validEnd
 		if truncated > 0 {
+			self.lock.Lock()
+			defer self.lock.Unlock()
 			let clean = List[U8].WithCapacity(validEnd)
 			if validEnd > 0 {
 				clean.AppendSlice(sl[0..validEnd])
 			}
-			_ = fs.WriteBytes(path, clean.AsSlice())
+			let tmpPath = path + ".truncate.tmp"
+			match fs.WriteBytes(tmpPath, clean.AsSlice()) {
+				.Ok(_) => _ = fs.Rename(tmpPath, path)
+				.Err(_) => _ = fs.WriteBytes(path, clean.AsSlice())
+			}
 		}
 		.Ok(.(replayed, truncated))
 	}

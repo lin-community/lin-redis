@@ -879,8 +879,14 @@ def RedisStore {
 				.None => return .(.Error("ERR value is not an integer or out of range"), false)
 			}
 			let expMs = if cmd == "SETEX" {
+				if ttl > 9_000_000_000_000 {
+					return .(.Error("ERR invalid expire time"), false)
+				}
 				nowMs + ttl * 1000
 			} else {
+				if ttl > 9_000_000_000_000_000 {
+					return .(.Error("ERR invalid expire time"), false)
+				}
 				nowMs + ttl
 			}
 			RedisStore.PutEntryLocked(st, args[1], .Str(args[3]), expMs, nowMs)
@@ -1038,20 +1044,29 @@ def RedisStore {
 				.None => return .(.Int(0), false)
 			}
 			let expMs = if cmd == "EXPIRE" {
-				if tval > 9_000_000_000_000 {
+				if tval <= 0 {
+					0
+				} else if tval > 9_000_000_000_000 {
 					return .(.Error("ERR invalid expire time"), false)
+				} else {
+					nowMs + tval * 1000
 				}
-				nowMs + tval * 1000
 			} else if cmd == "PEXPIRE" {
-				if tval > 9_000_000_000_000_000 {
+				if tval <= 0 {
+					0
+				} else if tval > 9_000_000_000_000_000 {
 					return .(.Error("ERR invalid expire time"), false)
+				} else {
+					nowMs + tval
 				}
-				nowMs + tval
 			} else if cmd == "EXPIREAT" {
-				if tval > 9_000_000_000_000 {
+				if tval <= 0 {
+					0
+				} else if tval > 9_000_000_000_000 {
 					return .(.Error("ERR invalid expire time"), false)
+				} else {
+					tval * 1000
 				}
-				tval * 1000
 			} else {
 				tval
 			}
@@ -1148,7 +1163,7 @@ def RedisStore {
 			return self.CmdScanLocked(args, nowMs)
 		}
 		if cmd == "INFO" {
-			let info = "# Server\r\nredis_version:7.2.0-lin-redis\r\nlin_redis_version:0.2.0\r\n# Stats\r\ntotal_commands_processed:" +
+			let info = "# Server\r\nredis_version:7.2.0-lin-redis\r\nlin_redis_version:0.3.2\r\n# Stats\r\ntotal_commands_processed:" +
 				(*st).commandsProcessed.ToString() + "\r\nevicted_keys:" +
 				(*st).evictionCount.ToString() + "\r\nexpired_keys:" +
 				(*st).expiredCount.ToString() + "\r\n# Keyspace\r\ndb0:keys=" +

@@ -7,7 +7,6 @@
 
 import lin_redis.engine
 import core.atomic
-import std.fs
 import std.net
 import std.strings
 import std.testing
@@ -257,13 +256,8 @@ pub fun TestWatchMultiExecConcurrentConflictAndPersistence(t: ^testing.Test) {
 	}
 
 	// 3. AOF torn-tail crash recovery!
-	let dir = "/tmp/lin-redis-aof-test-" + now.ToString()
-	_ = fs.EnsureDir(dir)
+	let dir = t.TempDir()
 	let aofPath = dir + "/appendonly.aof"
-	defer {
-		_ = fs.Remove(aofPath)
-		_ = fs.Remove(dir)
-	}
 	let aof = AofManager.New(aofPath, true)
 	aof.AppendCommand(["SET", "survive", "yes"])
 	aof.AppendCommand(["INCR", "hits"])

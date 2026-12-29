@@ -119,6 +119,14 @@ def PubSubHub {
 		_ = (*self.inner).subs.Delete(id)
 	}
 
+	/// Atomically updates a subscriber's RESP protocol version (2 or 3) under `hub.lock`
+	/// so concurrent `Publish` calls never data-race on `SubHandle.proto`.
+	pub fun SetProto(self, sub: ^SubHandle, proto: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*sub).proto = proto
+	}
+
 	pub fun Subscribe(self, sub: ^SubHandle, channel: String) -> I64 {
 		self.lock.Lock()
 		defer self.lock.Unlock()

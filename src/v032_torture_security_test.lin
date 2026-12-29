@@ -1,0 +1,630 @@
+//! v0.3.2 Crash-Recovery, Wire-Security, TTL Boundary, and 8-Coroutine Concurrent
+//! RESP Loopback Stress Torture Suite for `lin-redis` (isolated via `t.TempDir()`).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_redis.transport
+import core.atomic
+import std.fs
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+fun V032SendCmd(var sock: net.TcpStream, args: List[String]) -> RespValue ! String {
+	let wire = List[U8].WithCapacity(128)
+	EncodeCommandInto(wire, args)
+	if !transport.WriteAllRedis(var sock, wire.AsSlice()) {
+		return .Err("tcp write failed")
+	}
+	let buf = List[U8].WithCapacity(4096)
+	for true {
+		match ParseRespValue(buf.AsSlice(), 0, 0) {
+			.Ok(.Some(pair)) => return .Ok(pair.0)
+			.Ok(.None) => {}
+			.Err(e) => return .Err("resp parse failed: " + e.ToString())
+		}
+		match sock.Read(buf, 65536) {
+			.Ok(n) => if n <= 0 {
+				return .Err("tcp eof")
+			}
+			.Err(e) => return .Err("tcp read failed: " + e.ToString())
+		}
+	}
+	.Err("unreachable")
+}
+
+fun V032AssertTcpBombRejected(t: ^testing.Test, addr: net.SocketAddr, payload: Slice[U8], label: String) {
+	var sock = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(label + ": connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer sock.Close()
+	sock.SetReadTimeout(time.Duration.FromMillis(2000))
+	sock.SetWriteTimeout(time.Duration.FromMillis(2000))
+	_ = transport.WriteAllRedis(var sock, payload)
+
+	let rx = List[U8].WithCapacity(256)
+	var closed = false
+	var reads: I64 = 0
+	for reads < 8 {
+		match sock.Read(rx, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					closed = true
+					break
+				}
+			}
+			.Err(_) => {
+				closed = true
+				break
+			}
+		}
+		reads += 1
+	}
+	let txt = String.FromBytes(rx.AsSlice())
+	t.Assert(txt.Contains("-ERR"), label + ": expected -ERR protocol rejection, got: " + txt)
+	t.Assert(closed, label + ": server must close connection cleanly after RESP bomb")
+}
+
+@Test
+pub fun TestV032AofTornWriteMultiOffsetRecovery(t: ^testing.Test) {
+	let now: I64 = 1_750_000_000_000
+
+	// Build a clean committed AOF prefix exercising SET, HSET, LPUSH, EXPIRE, and DEL.
+	let seedDir = t.TempDir()
+	let seedPath = seedDir + "/seed.aof"
+	let seedAof = AofManager.New(seedPath, true)
+	seedAof.AppendCommand(["SET", "k_keep", "hello-v032"])
+	seedAof.AppendCommand(["SET", "k_temp", "ephemeral"])
+	seedAof.AppendCommand(["HSET", "h_user", "name", "alice", "role", "admin"])
+	seedAof.AppendCommand(["LPUSH", "l_jobs", "job1", "job2", "job3"])
+	seedAof.AppendCommand(["EXPIRE", "k_keep", "120"])
+	seedAof.AppendCommand(["DEL", "k_temp"])
+
+	let prefixBytes = t.AssertOk(fs.ReadBytes(seedPath))
+	let prefixLen = prefixBytes.Len()
+	t.Assert(prefixLen > 0, "seed AOF prefix must be non-empty")
+
+	// 7 distinct torn-write / corrupt-tail scenarios:
+	// 0: mid-array prefix (`*`)
+	// 1: mid-array count (`*3`)
+	// 2: mid-bulk length (`*3\r\n$3\r\nSET\r\n$8`)
+	// 3: mid-bulk payload (`*3\r\n$3\r\nSET\r\n$8\r\ntorn_key\r\n$10\r\nhalf`)
+	// 4: mid-CRLF (`*3\r\n$3\r\nSET\r\n$8\r\ntorn_key\r\n$4\r\nval1\r`)
+	// 5: corrupt inline-like tail (`SET evil_inline injected\r\n`)
+	// 6: corrupt non-numeric bulk header (`*3\r\n$xyz\r\nSET\r\n`)
+	let tails: List[String] = [
+		"*",
+		"*3",
+		"*3\r\n$3\r\nSET\r\n$8",
+		"*3\r\n$3\r\nSET\r\n$8\r\ntorn_key\r\n$10\r\nhalf",
+		"*3\r\n$3\r\nSET\r\n$8\r\ntorn_key\r\n$4\r\nval1\r",
+		"SET evil_inline injected\r\n",
+		"*3\r\n$xyz\r\nSET\r\n",
+	]
+
+	var ti: I64 = 0
+	for ti < tails.Len() {
+		let tailStr = tails[ti]
+		let caseDir = t.TempDir()
+		let aofPath = caseDir + "/appendonly.aof"
+		let combined = List[U8].WithCapacity(prefixLen + tailStr.Len())
+		combined.AppendSlice(prefixBytes.AsSlice())
+		combined.AppendSlice(tailStr.Bytes())
+		_ = t.AssertOk(fs.WriteBytes(aofPath, combined.AsSlice()))
+
+		let mgr = AofManager.New(aofPath, true)
+		let store = RedisStore.New(StoreConfig.Default())
+		let res = t.AssertOk(mgr.ReplayAndTruncate(store, now))
+		t.Equal(res.0, 6, "case " + ti.ToString() + ": exactly 6 committed AOF commands replayed")
+		t.Equal(res.1, tailStr.Len(), "case " + ti.ToString() + ": exact torn tail bytes truncated")
+
+		// Verify truncated AOF file on disk equals exact valid prefix length.
+		let afterBytes = t.AssertOk(fs.ReadBytes(aofPath))
+		t.Equal(afterBytes.Len(), prefixLen, "case " + ti.ToString() + ": on-disk AOF truncated to prefixLen")
+
+		// Verify intact committed state.
+		match store.Execute(["GET", "k_keep"], now).0 {
+			.Bulk(v) => t.Equal(v, "hello-v032", "case " + ti.ToString() + ": SET restored")
+			_ => t.Fail("case " + ti.ToString() + ": missing k_keep")
+		}
+		match store.Execute(["PTTL", "k_keep"], now).0 {
+			.Int(ms) => t.Equal(ms, 120_000, "case " + ti.ToString() + ": EXPIRE restored accurately")
+			_ => t.Fail("case " + ti.ToString() + ": missing PTTL on k_keep")
+		}
+		match store.Execute(["GET", "k_temp"], now).0 {
+			.Null => {}
+			_ => t.Fail("case " + ti.ToString() + ": DEL must keep k_temp absent")
+		}
+		match store.Execute(["HGET", "h_user", "name"], now).0 {
+			.Bulk(v) => t.Equal(v, "alice", "case " + ti.ToString() + ": HSET name restored")
+			_ => t.Fail("case " + ti.ToString() + ": missing h_user name")
+		}
+		match store.Execute(["HGET", "h_user", "role"], now).0 {
+			.Bulk(v) => t.Equal(v, "admin", "case " + ti.ToString() + ": HSET role restored")
+			_ => t.Fail("case " + ti.ToString() + ": missing h_user role")
+		}
+		match store.Execute(["LRANGE", "l_jobs", "0", "-1"], now).0 {
+			.Array(arr) => {
+				t.Equal(arr.Len(), 3, "case " + ti.ToString() + ": LPUSH 3 items restored")
+				match arr[0] {
+					.Bulk(s) => t.Equal(s, "job3", "case " + ti.ToString() + ": LPUSH head is job3")
+					_ => t.Fail("expected Bulk job3")
+				}
+				match arr[2] {
+					.Bulk(s) => t.Equal(s, "job1", "case " + ti.ToString() + ": LPUSH tail is job1")
+					_ => t.Fail("expected Bulk job1")
+				}
+			}
+			_ => t.Fail("case " + ti.ToString() + ": missing l_jobs list")
+		}
+		match store.Execute(["GET", "torn_key"], now).0 {
+			.Null => {}
+			_ => t.Fail("case " + ti.ToString() + ": torn_key must not exist")
+		}
+		match store.Execute(["GET", "evil_inline"], now).0 {
+			.Null => {}
+			_ => t.Fail("case " + ti.ToString() + ": corrupt inline tail must NOT be executed")
+		}
+		ti += 1
+	}
+
+	// Also verify full RedisServer.Bind startup crash recovery on a torn AOF directory.
+	let srvDir = t.TempDir()
+	let srvAofPath = srvDir + "/appendonly.aof"
+	let tornBlob = List[U8].WithCapacity(prefixLen + 32)
+	tornBlob.AppendSlice(prefixBytes.AsSlice())
+	tornBlob.AppendSlice("*3\r\n$3\r\nSET\r\n$5\r\ncrash\r\n$9\r\npart".Bytes())
+	_ = t.AssertOk(fs.WriteBytes(srvAofPath, tornBlob.AsSlice()))
+
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.dataDir = srvDir
+	cfg.enableAof = true
+	let srv = t.AssertOk(RedisServer.Bind(cfg))
+	defer srv.Shutdown()
+	match srv.store.Execute(["GET", "k_keep"], NowMillis()).0 {
+		.Bulk(v) => t.Equal(v, "hello-v032", "RedisServer.Bind recovered k_keep from torn AOF")
+		_ => t.Fail("RedisServer.Bind failed to recover k_keep")
+	}
+	match srv.store.Execute(["GET", "crash"], NowMillis()).0 {
+		.Null => {}
+		_ => t.Fail("RedisServer.Bind must discard torn crash key")
+	}
+}
+
+@Test
+pub fun TestV032RespBombAuthAndTtlBoundarySecurity(t: ^testing.Test) {
+	// 1. Parser-level RESP bomb fail-closed checks (zero giant buffer allocation).
+	t.Assert(ParseRespValue("$1073741824\r\n".Bytes(), 0, 0).IsErr(), "ParseRespValue rejects 1GiB bulk bomb")
+	t.Assert(ParseCommandFrame("$1073741824\r\n".Bytes(), 0).IsErr(), "ParseCommandFrame rejects top-level $1GiB bomb")
+	t.Assert(
+		ParseCommandFrame("*1\r\n$1073741824\r\n".Bytes(), 0).IsErr(),
+		"ParseCommandFrame rejects multibulk $1GiB bomb",
+	)
+	t.Assert(ParseRespValue("*100000000\r\n".Bytes(), 0, 0).IsErr(), "ParseRespValue rejects 100M array bomb")
+	t.Assert(ParseCommandFrame("*100000000\r\n".Bytes(), 0).IsErr(), "ParseCommandFrame rejects 100M array bomb")
+	t.Assert(ParseCommandFrame("*-99\r\n".Bytes(), 0).IsErr(), "ParseCommandFrame rejects negative multibulk <-1")
+
+	// Incomplete max-size header must return Ok(None) without giant pre-allocation.
+	match ParseCommandFrame("*65536\r\n".Bytes(), 0) {
+		.Ok(.None) => {}
+		_ => t.Fail("incomplete *65536 header should return Ok(None)")
+	}
+	match ParseRespValue("*65536\r\n".Bytes(), 0, 0) {
+		.Ok(.None) => {}
+		_ => t.Fail("incomplete *65536 RESP value should return Ok(None)")
+	}
+
+	// Deeply nested arrays (> MAX_NESTING_DEPTH = 16).
+	let deepSb = StringBuilder.WithCapacity(128)
+	var d: I64 = 0
+	for d < 24 {
+		deepSb.Append("*1\r\n")
+		d += 1
+	}
+	deepSb.Append(":1\r\n")
+	let deepStr = deepSb.Build()
+	t.Assert(ParseRespValue(deepStr.Bytes(), 0, 0).IsErr(), "ParseRespValue rejects 24-deep nested array")
+	t.Assert(ParseCommandFrame(deepStr.Bytes(), 0).IsErr(), "ParseCommandFrame rejects nested array")
+
+	// Oversized inline line (> 64KiB).
+	let hugeInline = List[U8].WithCapacity(70_000)
+	var hi: I64 = 0
+	for hi < 70_000 {
+		hugeInline.Push(b'A')
+		hi += 1
+	}
+	t.Assert(ParseCommandFrame(hugeInline.AsSlice(), 0).IsErr(), "ParseCommandFrame rejects 70KiB inline line")
+
+	// 2. Constant-time AUTH verification checks.
+	t.Assert(VerifyAuthPassword("S3cr3t#Pass!2026", "S3cr3t#Pass!2026"), "exact password matches")
+	t.Assert(!VerifyAuthPassword("S3cr3t#Pass!2025", "S3cr3t#Pass!2026"), "1-byte diff same-len rejected")
+	t.Assert(!VerifyAuthPassword("S3cr3t", "S3cr3t#Pass!2026"), "prefix diff-len rejected")
+	t.Assert(!VerifyAuthPassword("", "S3cr3t#Pass!2026"), "empty vs non-empty rejected")
+
+	// 3. Deterministic TTL boundary accuracy (EX / PX / PEXPIRE / TTL / PTTL / overflow-safe negative EXPIRE).
+	let st = RedisStore.New(StoreConfig.Default())
+	let t0: I64 = 1_750_000_000_000
+	_ = st.Execute(["SET", "k_ex", "v1", "EX", "5"], t0)
+	match st.Execute(["TTL", "k_ex"], t0).0 {
+		.Int(v) => t.Equal(v, 5, "EX 5 initial TTL == 5")
+		_ => t.Fail("expected Int TTL")
+	}
+	match st.Execute(["PTTL", "k_ex"], t0).0 {
+		.Int(v) => t.Equal(v, 5000, "EX 5 initial PTTL == 5000")
+		_ => t.Fail("expected Int PTTL")
+	}
+	// Exact boundary: t0 + 4999 is live with PTTL == 1; t0 + 5000 is expired!
+	match st.Execute(["GET", "k_ex"], t0 + 4999).0 {
+		.Bulk(v) => t.Equal(v, "v1", "k_ex live at expiry - 1ms")
+		_ => t.Fail("k_ex should still be live at t0+4999")
+	}
+	match st.Execute(["PTTL", "k_ex"], t0 + 4999).0 {
+		.Int(v) => t.Equal(v, 1, "k_ex PTTL == 1ms at boundary - 1")
+		_ => t.Fail("expected PTTL 1")
+	}
+	match st.Execute(["GET", "k_ex"], t0 + 5000).0 {
+		.Null => {}
+		_ => t.Fail("k_ex must expire at exact boundary t0+5000")
+	}
+	match st.Execute(["TTL", "k_ex"], t0 + 5000).0 {
+		.Int(v) => t.Equal(v, -2, "expired key TTL == -2")
+		_ => t.Fail("expected TTL -2")
+	}
+	match st.Execute(["PTTL", "k_ex"], t0 + 5000).0 {
+		.Int(v) => t.Equal(v, -2, "expired key PTTL == -2")
+		_ => t.Fail("expected PTTL -2")
+	}
+
+	// PX 250 boundary
+	_ = st.Execute(["SET", "k_px", "v2", "PX", "250"], t0)
+	match st.Execute(["PTTL", "k_px"], t0 + 249).0 {
+		.Int(v) => t.Equal(v, 1, "PX 250 PTTL == 1 at +249ms")
+		_ => t.Fail("expected PTTL 1")
+	}
+	match st.Execute(["GET", "k_px"], t0 + 250).0 {
+		.Null => {}
+		_ => t.Fail("PX 250 must expire at +250ms")
+	}
+
+	// PEXPIRE 150 boundary + PERSIST
+	_ = st.Execute(["SET", "k_pe", "v3"], t0)
+	match st.Execute(["TTL", "k_pe"], t0).0 {
+		.Int(v) => t.Equal(v, -1, "non-expiring key TTL == -1")
+		_ => t.Fail("expected TTL -1")
+	}
+	match st.Execute(["PEXPIRE", "k_pe", "150"], t0).0 {
+		.Int(v) => t.Equal(v, 1, "PEXPIRE returns 1")
+		_ => t.Fail("expected PEXPIRE 1")
+	}
+	match st.Execute(["PTTL", "k_pe"], t0 + 149).0 {
+		.Int(v) => t.Equal(v, 1, "PEXPIRE 150 live at +149ms")
+		_ => t.Fail("expected PTTL 1")
+	}
+	match st.Execute(["GET", "k_pe"], t0 + 150).0 {
+		.Null => {}
+		_ => t.Fail("PEXPIRE 150 must expire at +150ms")
+	}
+
+	// Negative huge EXPIRE must delete immediately (no signed-int multiplication wrap!).
+	_ = st.Execute(["SET", "k_neg", "v4"], t0)
+	match st.Execute(["EXPIRE", "k_neg", "-9223372036854775800"], t0).0 {
+		.Int(v) => t.Equal(v, 1, "negative EXPIRE deletes immediately")
+		_ => t.Fail("expected Int 1")
+	}
+	match st.Execute(["GET", "k_neg"], t0).0 {
+		.Null => {}
+		_ => t.Fail("negative EXPIRE must not wrap to future timestamp")
+	}
+
+	// 4. Live TCP loopback RESP bomb rejection + AUTH enforcement + live PX expiry!
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.requirePass = "TortureSecret#032"
+	let srv = t.AssertOk(RedisServer.Bind(cfg))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad addr")
+			return
+		}
+	}
+
+	V032AssertTcpBombRejected(t, addr, "$1073741824\r\n".Bytes(), "tcp raw $1GiB bomb")
+	V032AssertTcpBombRejected(t, addr, "*1\r\n$1073741824\r\n".Bytes(), "tcp multibulk $1GiB bomb")
+	V032AssertTcpBombRejected(t, addr, "*100000000\r\n".Bytes(), "tcp *100M array bomb")
+	V032AssertTcpBombRejected(t, addr, deepStr.Bytes(), "tcp deeply nested array bomb")
+	V032AssertTcpBombRejected(t, addr, hugeInline.AsSlice(), "tcp 70KiB inline bomb")
+
+	// Verify server is still healthy and rejects ALL unauthenticated commands.
+	var cli = t.AssertOk(net.TcpStream.Connect(addr))
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(3000))
+
+	let blockedCmds: List[List[String]] = [
+		["GET", "secret"], ["SET", "secret", "val"], ["PING"], ["INFO"], ["CONFIG", "GET", "*"],
+		["METRICS"], ["ROLE"], ["MULTI"], ["HELLO", "3"],
+	]
+	var ci: I64 = 0
+	for ci < blockedCmds.Len() {
+		match t.AssertOk(V032SendCmd(var cli, blockedCmds[ci])) {
+			.Error(msg) => t.Assert(
+				msg.Contains("NOAUTH"),
+				"unauthed " + blockedCmds[ci][0] + " must return NOAUTH, got: " + msg,
+			)
+			_ => t.Fail("unauthed " + blockedCmds[ci][0] + " must fail with NOAUTH")
+		}
+		ci += 1
+	}
+
+	// Wrong password rejected -> valid password accepted!
+	match t.AssertOk(V032SendCmd(var cli, ["AUTH", "WrongPass"])) {
+		.Error(msg) => t.Assert(msg.Contains("WRONGPASS"), "wrong password returns WRONGPASS: " + msg)
+		_ => t.Fail("wrong password must fail")
+	}
+	match t.AssertOk(V032SendCmd(var cli, ["AUTH", "TortureSecret#032"])) {
+		.SimpleString(s) => t.Equal(s, "OK", "valid AUTH succeeds")
+		_ => t.Fail("valid AUTH failed")
+	}
+	match t.AssertOk(V032SendCmd(var cli, ["INFO"])) {
+		.Bulk(s) => t.Assert(s.Contains("lin_redis_version:0.3.2"), "INFO advertises 0.3.2: " + s)
+		_ => t.Fail("expected Bulk INFO")
+	}
+
+	// Live TCP PX expiration accuracy check.
+	_ = t.AssertOk(V032SendCmd(var cli, ["SET", "live_px", "alive", "PX", "120"]))
+	match t.AssertOk(V032SendCmd(var cli, ["GET", "live_px"])) {
+		.Bulk(s) => t.Equal(s, "alive", "live_px present immediately")
+		_ => t.Fail("expected live_px alive")
+	}
+	match t.AssertOk(V032SendCmd(var cli, ["PTTL", "live_px"])) {
+		.Int(ms) => t.Assert(ms > 0 && ms <= 120, "live_px PTTL in (0, 120], got " + ms.ToString())
+		_ => t.Fail("expected Int PTTL")
+	}
+	time.SleepMillis(160)
+	match t.AssertOk(V032SendCmd(var cli, ["GET", "live_px"])) {
+		.Null => {}
+		_ => t.Fail("live_px must expire after 160ms")
+	}
+	match t.AssertOk(V032SendCmd(var cli, ["TTL", "live_px"])) {
+		.Int(v) => t.Equal(v, -2, "expired live_px TTL == -2")
+		_ => t.Fail("expected TTL -2")
+	}
+}
+
+@Test
+pub fun TestV032EightCoroutineConcurrentRespLoopbackStress(t: ^testing.Test) {
+	let dataDir = t.TempDir()
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.dataDir = dataDir
+	cfg.enableAof = true
+	cfg.requirePass = "RacePass#032"
+	let srv = t.AssertOk(RedisServer.Bind(cfg))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad addr")
+			return
+		}
+	}
+
+	let workers: I64 = 8
+	let rounds: I64 = 12
+	let done = box atomic.I64.New(0)
+	let errors = box atomic.I64.New(0)
+
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		_ = spawn {
+			defer {
+				_ = (*done).FetchAdd(1)
+			}
+			var sock = match net.TcpStream.Connect(addr) {
+				.Ok(s) => s
+				.Err(_) => {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+			}
+			defer sock.Close()
+			sock.SetReadTimeout(time.Duration.FromMillis(5000))
+			sock.SetWriteTimeout(time.Duration.FromMillis(5000))
+
+			// Verify unauthenticated request is rejected before AUTH.
+			match V032SendCmd(var sock, ["PING"]) {
+				.Ok(.Error(m)) => if !m.Contains("NOAUTH") {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				_ => {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+			}
+			match V032SendCmd(var sock, ["AUTH", "RacePass#032"]) {
+				.Ok(.SimpleString(s)) => if s != "OK" {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				_ => {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+			}
+
+			var r: I64 = 0
+			for r < rounds {
+				let tag = wid.ToString() + ":" + r.ToString()
+				let kStr = "str:" + tag
+				let kTmp = "tmp:" + tag
+
+				// SET + GET
+				match V032SendCmd(var sock, ["SET", kStr, "val-" + tag]) {
+					.Ok(.SimpleString(s)) => if s != "OK" {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match V032SendCmd(var sock, ["GET", kStr]) {
+					.Ok(.Bulk(s)) => if s != "val-" + tag {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+
+				// INCR shared counter
+				match V032SendCmd(var sock, ["INCR", "shared:cnt"]) {
+					.Ok(.Int(v)) => if v <= 0 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+
+				// HSET + HGET shared hash
+				match V032SendCmd(var sock, ["HSET", "shared:hash", tag, "hv-" + tag]) {
+					.Ok(.Int(_)) => {}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+
+				// LPUSH shared list
+				match V032SendCmd(var sock, ["LPUSH", "shared:list", "item-" + tag]) {
+					.Ok(.Int(v)) => if v <= 0 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+
+				// EXPIRE + DEL on temp key
+				_ = V032SendCmd(var sock, ["SET", kTmp, "temp"])
+				match V032SendCmd(var sock, ["EXPIRE", kTmp, "60"]) {
+					.Ok(.Int(v)) => if v != 1 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match V032SendCmd(var sock, ["DEL", kTmp]) {
+					.Ok(.Int(v)) => if v != 1 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+
+				// MULTI / EXEC atomic transaction
+				match V032SendCmd(var sock, ["MULTI"]) {
+					.Ok(.SimpleString(s)) => if s != "OK" {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match V032SendCmd(var sock, ["INCR", "shared:tx_cnt"]) {
+					.Ok(.SimpleString(s)) => if s != "QUEUED" {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match V032SendCmd(var sock, ["SET", "tx:" + tag, "committed"]) {
+					.Ok(.SimpleString(s)) => if s != "QUEUED" {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match V032SendCmd(var sock, ["EXEC"]) {
+					.Ok(.Array(arr)) => if arr.Len() != 2 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				r += 1
+			}
+		}
+
+		w += 1
+	}
+
+	let deadline = NowMillis() + 30_000
+	for (*done).Load() < workers && NowMillis() < deadline {
+		time.SleepMillis(10)
+	}
+	t.Equal((*done).Load(), workers, "all 8 stress coroutines must complete")
+	t.Equal((*errors).Load(), 0, "all 8 stress coroutines must complete with 0 errors")
+
+	// Verify exact aggregate invariants across all 8 x 12 = 96 rounds!
+	let expectedTotal = workers * rounds
+	var verify = t.AssertOk(net.TcpStream.Connect(addr))
+	defer verify.Close()
+	verify.SetReadTimeout(time.Duration.FromMillis(3000))
+	_ = t.AssertOk(V032SendCmd(var verify, ["AUTH", "RacePass#032"]))
+
+	match t.AssertOk(V032SendCmd(var verify, ["GET", "shared:cnt"])) {
+		.Bulk(s) => t.Equal(s, expectedTotal.ToString(), "shared:cnt == 96")
+		_ => t.Fail("missing shared:cnt")
+	}
+	match t.AssertOk(V032SendCmd(var verify, ["GET", "shared:tx_cnt"])) {
+		.Bulk(s) => t.Equal(s, expectedTotal.ToString(), "shared:tx_cnt == 96")
+		_ => t.Fail("missing shared:tx_cnt")
+	}
+	match t.AssertOk(V032SendCmd(var verify, ["LLEN", "shared:list"])) {
+		.Int(n) => t.Equal(n, expectedTotal, "shared:list LLEN == 96")
+		_ => t.Fail("missing shared:list")
+	}
+	match t.AssertOk(V032SendCmd(var verify, ["HLEN", "shared:hash"])) {
+		.Int(n) => t.Equal(n, expectedTotal, "shared:hash HLEN == 96")
+		_ => t.Fail("missing shared:hash")
+	}
+}

@@ -810,12 +810,14 @@ fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I6
 								helloErr = "NOPROTO unsupported protocol version"
 							}
 						}
+						var pendingClientName: ?String = .None
 						var hi: I64 = 2
 						for helloOk && hi < args.Len() {
 							let opt = args[hi].ToAsciiUpper()
 							if opt == "AUTH" && hi + 2 < args.Len() {
 								if needsAuth {
 									if srv.authLimiter.IsBlocked(peerIp, nowMs) {
+										srv.store.Metrics().authFailuresTotal.Inc()
 										helloOk = false
 										helloErr = "ERR too many authentication failures, retry later"
 									} else if VerifyAuthPassword(args[hi + 2], srv.config.requirePass) {
@@ -830,7 +832,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I6
 								}
 								hi += 3
 							} else if opt == "SETNAME" && hi + 1 < args.Len() {
-								clientName = args[hi + 1]
+								pendingClientName = .Some(args[hi + 1])
 								hi += 2
 							} else {
 								hi += 1
@@ -844,13 +846,16 @@ fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I6
 							protocol.EncodeRespInto(txBuf, .Error("NOAUTH Authentication required."), proto)
 							continue
 						}
+						if let .Some(cn) = pendingClientName {
+							clientName = cn
+						}
 						proto = nextProto
 						if let .Some(sh) = subOpt {
-							(*sh).proto = proto
+							srv.hub.SetProto(sh, proto)
 						}
 						let helloMap: List[protocol.RespMapPair] = [
 							protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
-							protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.1") },
+							protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.2") },
 							protocol.RespMapPair{ key: .Bulk("proto"); val: .Int(proto) },
 							protocol.RespMapPair{ key: .Bulk("id"); val: .Int(clientId) },
 							protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },

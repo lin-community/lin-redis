@@ -212,6 +212,83 @@ pub fun NewRespBatchProtocol() -> smart_socket.Protocol[RespCommandBatch] {
 	}
 }
 
+/// Server-internal `Protocol[RespCommandBatch]` that preserves protocol errors as a terminal
+/// sentinel (`cmdBytes[i] == -1`) so `HandleSmartRedisBatch` can flush `-ERR ...` to the client
+/// before gracefully closing (`session.Close(false)`), instead of `smart-socket`'s immediate
+/// `DecodeError -> Close(true)` dropping the error reply unsent.
+internal fun NewServerRespBatchProtocol() -> smart_socket.Protocol[RespCommandBatch] {
+	smart_socket.Protocol[RespCommandBatch]{
+		decode: (var rb) => {
+			let rem = rb.ReadableLen()
+			if rem == 0 {
+				return .Ok(.None)
+			}
+			let sl = rb.ReadableSlice()
+			var pos: I64 = 0
+			let cmds = List[List[String]].WithCapacity(4)
+			let sizes = List[I64].WithCapacity(4)
+			let scratch = List[String].WithCapacity(8)
+			var protoErr = ""
+
+			for pos < sl.Len() && cmds.Len() < RESP_MAX_BATCH_COMMANDS {
+				match protocol.ParseCommandFrameInto(sl, pos, scratch) {
+					.Ok(.Some(consumed)) => {
+						pos += consumed
+						if scratch.Len() == 0 {
+							continue
+						}
+						let args = List[String].WithCapacity(scratch.Len())
+						var i: I64 = 0
+						for i < scratch.Len() {
+							args.Push(scratch[i])
+							i += 1
+						}
+						let stopAfter = ShouldStopBatchAfter(args[0])
+						cmds.Push(args)
+						sizes.Push(consumed)
+						if stopAfter {
+							break
+						}
+					}
+					.Ok(.None) => break
+					.Err(e) => {
+						protoErr = e.ToString()
+						pos = sl.Len()
+						break
+					}
+				}
+			}
+
+			if pos > 0 {
+				rb.Consume(pos)
+			}
+			if protoErr.Len() > 0 {
+				cmds.Push([protoErr])
+				sizes.Push(-1)
+				return .Ok(.Some(RespCommandBatch{ cmds: cmds; cmdBytes: sizes }))
+			}
+			if cmds.Len() == 0 {
+				if rb.ReadableLen() >= protocol.MAX_PIPELINE_BUF {
+					rb.Consume(rb.ReadableLen())
+					cmds.Push(["ERR Protocol error: pipeline buffer limit exceeded (32MiB)"])
+					sizes.Push(-1)
+					return .Ok(.Some(RespCommandBatch{ cmds: cmds; cmdBytes: sizes }))
+				}
+				return .Ok(.None)
+			}
+			.Ok(.Some(RespCommandBatch{ cmds: cmds; cmdBytes: sizes }))
+		}
+		encode: (batch, var out) => {
+			var i: I64 = 0
+			for i < batch.cmds.Len() {
+				protocol.EncodeCommandInto(out, batch.cmds[i])
+				i += 1
+			}
+			.Ok(.())
+		}
+	}
+}
+
 struct SmartRedisSessionState {
 	clientId: I64
 	peerIp: String
@@ -560,6 +637,16 @@ fun HandleSmartRedisBatch(
 		let args = batch.cmds[bi]
 		let consumed = batch.cmdBytes[bi]
 		bi += 1
+		if consumed < 0 {
+			let errMsg = if args.Len() > 0 {
+				args[0]
+			} else {
+				"ERR Protocol error"
+			}
+			protocol.EncodeRespInto(txBuf, .Error(errMsg), (*st).proto)
+			shouldClose = true
+			break
+		}
 		if args.Len() == 0 {
 			continue
 		}
@@ -643,12 +730,14 @@ fun HandleSmartRedisBatch(
 					helloErr = "NOPROTO unsupported protocol version"
 				}
 			}
+			var pendingClientName: ?String = .None
 			var hi: I64 = 2
 			for helloOk && hi < args.Len() {
 				let opt = args[hi].ToAsciiUpper()
 				if opt == "AUTH" && hi + 2 < args.Len() {
 					if needsAuth {
 						if srv.authLimiter.IsBlocked((*st).peerIp, nowMs) {
+							srv.store.Metrics().authFailuresTotal.Inc()
 							helloOk = false
 							helloErr = "ERR too many authentication failures, retry later"
 						} else if VerifyAuthPassword(args[hi + 2], srv.config.requirePass) {
@@ -663,7 +752,7 @@ fun HandleSmartRedisBatch(
 					}
 					hi += 3
 				} else if opt == "SETNAME" && hi + 1 < args.Len() {
-					(*st).clientName = args[hi + 1]
+					pendingClientName = .Some(args[hi + 1])
 					hi += 2
 				} else {
 					hi += 1
@@ -677,13 +766,16 @@ fun HandleSmartRedisBatch(
 				txBuf.AppendSlice(statics.noAuthErr.AsSlice())
 				continue
 			}
+			if let .Some(cn) = pendingClientName {
+				(*st).clientName = cn
+			}
 			(*st).proto = nextProto
 			if let .Some(sh) = (*st).subOpt {
-				(*sh).proto = nextProto
+				srv.hub.SetProto(sh, nextProto)
 			}
 			let helloMap: List[protocol.RespMapPair] = [
 				protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
-				protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.1") },
+				protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.2") },
 				protocol.RespMapPair{ key: .Bulk("proto"); val: .Int((*st).proto) },
 				protocol.RespMapPair{ key: .Bulk("id"); val: .Int((*st).clientId) },
 				protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
@@ -1246,7 +1338,11 @@ fun BuildSmartRedisQuickServer(
 					}
 				}
 				.DecodeError(err) => {
-					let msg = "-ERR " + err.message + "\r\n"
+					let msg = if err.message.StartsWith("ERR ") {
+						"-" + err.message + "\r\n"
+					} else {
+						"-ERR " + err.message + "\r\n"
+					}
 					_ = session.Write(msg.Bytes())
 					session.Close(false)
 				}
@@ -1264,9 +1360,9 @@ fun BuildSmartRedisQuickServer(
 							if let .Some(link) = (*st).replicaLink {
 								srv.repl.UnregisterReplica((*link).id)
 							}
+							let after = (*srv.activeConns).FetchSub(1) - 1
+							srv.store.Metrics().clientsGauge.Set(after as F64)
 						}
-						let after = (*srv.activeConns).FetchSub(1) - 1
-						srv.store.Metrics().clientsGauge.Set(after as F64)
 					}
 				}
 				_ => {}
@@ -1275,7 +1371,7 @@ fun BuildSmartRedisQuickServer(
 	}
 
 	var qs = smart_socket.QuickServer[RespCommandBatch]
-		.New(NewRespBatchProtocol(), proc)
+		.New(NewServerRespBatchProtocol(), proc)
 		.WithOptions(opts)
 
 	if let .Some(tcfg) = tlsCfgOpt {

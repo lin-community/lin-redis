@@ -101,6 +101,9 @@ fun ParseStrictSignedI64(data: Slice[U8]) -> ?I64 {
 			return .None
 		}
 		let d = (b - b'0') as I64
+		if neg && acc == 922337203685477580 && d == 8 && i == n - 1 {
+			return .Some(-9223372036854775807 - 1)
+		}
 		if acc > (9223372036854775807 - d) / 10 {
 			return .None
 		}
@@ -163,6 +166,9 @@ pub fun ParseCommandFrameInto(buf: Slice[U8], off: I64, args: List[String]) -> ?
 		return .Ok(.None)
 	}
 	let first = buf[off]
+	if first == b'$' {
+		return .Err(RedisErr.New("ERR", "Protocol error: unexpected '$' bulk string at command top level"))
+	}
 	if first == b'*' {
 		let hdrEnd = FindCrlf(buf, off + 1)
 		if hdrEnd < 0 {
@@ -175,13 +181,25 @@ pub fun ParseCommandFrameInto(buf: Slice[U8], off: I64, args: List[String]) -> ?
 			.Some(v) => v
 			.None => return .Err(RedisErr.New("ERR", "Protocol error: invalid multibulk length"))
 		}
+		if count < -1 {
+			return .Err(RedisErr.New("ERR", "Protocol error: invalid multibulk length"))
+		}
 		if count <= 0 {
 			return .Ok(.Some(hdrEnd + 2 - off))
 		}
 		if count > MAX_ARRAY_LEN {
 			return .Err(RedisErr.New("ERR", "Protocol error: multibulk array length exceeds limit (65536)"))
 		}
-		args.Reserve(count)
+		let remAfterHdr = n - (hdrEnd + 2)
+		let maxPossible = remAfterHdr / 6
+		let initCap = if count < maxPossible {
+			count
+		} else {
+			maxPossible
+		}
+		if initCap > 0 {
+			args.Reserve(initCap)
+		}
 		var pos = hdrEnd + 2
 		var i: I64 = 0
 		for i < count {
@@ -359,6 +377,9 @@ pub fun ParseRespValue(buf: Slice[U8], off: I64, depth: I64) -> ?struct(RespValu
 		}
 	}
 	if tag == b'_' {
+		if hdr.Len() != 0 {
+			return .Err(RedisErr.New("ERR", "Protocol error: invalid RESP3 null"))
+		}
 		return .Ok(.Some(.(RespValue.Null, nextPos - off)))
 	}
 	if tag == b'#' {
@@ -418,7 +439,13 @@ pub fun ParseRespValue(buf: Slice[U8], off: I64, depth: I64) -> ?struct(RespValu
 		if count < 0 || count > MAX_ARRAY_LEN {
 			return .Err(RedisErr.New("ERR", "Protocol error: aggregate length exceeds MAX_ARRAY_LEN"))
 		}
-		let items = List[RespValue].WithCapacity(count)
+		let maxPossible = (n - nextPos) / 3
+		let initCap = if count < maxPossible {
+			count
+		} else {
+			maxPossible
+		}
+		let items = List[RespValue].WithCapacity(if initCap > 0 { initCap } else { 0 })
 		var pos = nextPos
 		var i: I64 = 0
 		for i < count {
@@ -448,7 +475,13 @@ pub fun ParseRespValue(buf: Slice[U8], off: I64, depth: I64) -> ?struct(RespValu
 		if pairsCount < 0 || pairsCount > MAX_ARRAY_LEN / 2 {
 			return .Err(RedisErr.New("ERR", "Protocol error: map length exceeds limit"))
 		}
-		let pairs = List[RespMapPair].WithCapacity(pairsCount)
+		let maxPossible = (n - nextPos) / 6
+		let initCap = if pairsCount < maxPossible {
+			pairsCount
+		} else {
+			maxPossible
+		}
+		let pairs = List[RespMapPair].WithCapacity(if initCap > 0 { initCap } else { 0 })
 		var pos = nextPos
 		var i: I64 = 0
 		for i < pairsCount {
