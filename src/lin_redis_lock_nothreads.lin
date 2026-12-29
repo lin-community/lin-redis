@@ -1,0 +1,7 @@
+//! Non-threaded `StoreLock` facade re-export.
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+import lin_redis.engine
+
+pub alias StoreLock = engine.StoreLock

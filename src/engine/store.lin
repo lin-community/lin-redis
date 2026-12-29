@@ -10,47 +10,7 @@ import std.time
 pub const MAX_KEYS_RESULT: I64 = 10000
 pub const MAX_SCAN_COUNT: I64 = 10000
 
-// --- Portable Coroutine-Safe Lock & Time ---
-
-@When(BuildTarget.HAS_THREADS)
-pub struct StoreLock {
-	internal ch: Channel[Bool]
-}
-
-@When(BuildTarget.HAS_THREADS)
-def StoreLock {
-	pub fun New() -> StoreLock {
-		let ch: Channel[Bool] = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		StoreLock{ ch: ch }
-	}
-
-	pub fun Lock(self) {
-		let ch = self.ch
-		_ = <-ch
-	}
-
-	pub fun Unlock(self) {
-		let ch = self.ch
-		_ = ch.TrySend(true)
-	}
-}
-
-@When(!BuildTarget.HAS_THREADS)
-pub struct StoreLock {
-	internal dummy: Bool
-}
-
-@When(!BuildTarget.HAS_THREADS)
-def StoreLock {
-	pub fun New() -> StoreLock {
-		StoreLock{ dummy: false }
-	}
-
-	pub fun Lock(self) {}
-
-	pub fun Unlock(self) {}
-}
+// --- Time ---
 
 /// Returns current Unix epoch wall-clock time in milliseconds (matches Redis `XADD *`,
 /// `EXPIREAT`, and `PEXPIREAT` semantics).

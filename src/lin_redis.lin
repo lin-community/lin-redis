@@ -8,9 +8,9 @@ import lin_redis.transport
 import smart_socket
 
 // --- protocol ---
-pub type RedisErr = protocol.RedisErr
-pub type RespMapPair = protocol.RespMapPair
-pub type RespValue = protocol.RespValue
+pub alias RedisErr = protocol.RedisErr
+pub alias RespMapPair = protocol.RespMapPair
+pub alias RespValue = protocol.RespValue
 pub const MAX_BULK_BYTES: I64 = protocol.MAX_BULK_BYTES
 pub const MAX_ARRAY_LEN: I64 = protocol.MAX_ARRAY_LEN
 pub const MAX_NESTING_DEPTH: I64 = protocol.MAX_NESTING_DEPTH
@@ -54,23 +54,24 @@ pub fun FormatScore(f: F64) -> String {
 }
 
 // --- engine ---
-pub type ZSetEntry = engine.ZSetEntry
-pub type ZSet = engine.ZSet
-pub type StreamId = engine.StreamId
-pub type StreamField = engine.StreamField
-pub type StreamEntry = engine.StreamEntry
-pub type RedisStream = engine.RedisStream
+pub alias ZSetEntry = engine.ZSetEntry
+pub alias ZSet = engine.ZSet
+pub alias StreamId = engine.StreamId
+pub alias StreamField = engine.StreamField
+pub alias StreamEntry = engine.StreamEntry
+pub alias RedisStream = engine.RedisStream
 pub const MAX_STREAM_FIELDS_PER_ENTRY: I64 = engine.MAX_STREAM_FIELDS_PER_ENTRY
 pub const STREAM_ID_MAX_PART: I64 = engine.STREAM_ID_MAX_PART
-pub type StoreLock = engine.StoreLock
-pub type ListDeque = engine.ListDeque
-pub type EntryValue = engine.EntryValue
-pub type KeyEntry = engine.KeyEntry
-pub type SnapshotItem = engine.SnapshotItem
-pub type StoreConfig = engine.StoreConfig
-pub type RedisMetrics = engine.RedisMetrics
-pub type RedisStore = engine.RedisStore
-pub type ParsedXRead = engine.ParsedXRead
+@When(BuildTarget.HAS_THREADS)
+pub alias StoreLock = engine.StoreLock
+pub alias ListDeque = engine.ListDeque
+pub alias EntryValue = engine.EntryValue
+pub alias KeyEntry = engine.KeyEntry
+pub alias SnapshotItem = engine.SnapshotItem
+pub alias StoreConfig = engine.StoreConfig
+pub alias RedisMetrics = engine.RedisMetrics
+pub alias RedisStore = engine.RedisStore
+pub alias ParsedXRead = engine.ParsedXRead
 pub const MAX_KEYS_RESULT: I64 = engine.MAX_KEYS_RESULT
 pub const MAX_SCAN_COUNT: I64 = engine.MAX_SCAN_COUNT
 
@@ -90,7 +91,7 @@ pub fun IsMutatingRedisCommand(cmd: String) -> Bool {
 	engine.IsMutatingRedisCommand(cmd)
 }
 
-pub type AofManager = engine.AofManager
+pub alias AofManager = engine.AofManager
 pub const MAX_RDB_RAW_BYTES: I64 = engine.MAX_RDB_RAW_BYTES
 
 pub fun EncodeRdbBytes(store: engine.RedisStore, nowMs: I64) -> List[U8] {
@@ -109,23 +110,26 @@ pub fun LoadRdbFile(store: engine.RedisStore, path: String, nowMs: I64) -> I64 !
 	engine.LoadRdbFile(store, path, nowMs)
 }
 
-pub type WaiterHub = engine.WaiterHub
+@When(BuildTarget.HAS_THREADS)
+pub alias WaiterHub = engine.WaiterHub
 
 pub fun WaitOnNotifyChannel(ch: Channel[Bool], timeoutMs: I64, startMs: I64, stopped: ^atomic.Bool) -> Bool {
 	engine.WaitOnNotifyChannel(ch, timeoutMs, startMs, stopped)
 }
 
-pub type TxSession = engine.TxSession
-pub type SubHandle = engine.SubHandle
-pub type PubSubHub = engine.PubSubHub
+pub alias TxSession = engine.TxSession
+@When(BuildTarget.HAS_THREADS)
+pub alias SubHandle = engine.SubHandle
+@When(BuildTarget.HAS_THREADS)
+pub alias PubSubHub = engine.PubSubHub
 pub const MAX_TX_QUEUE: I64 = engine.MAX_TX_QUEUE
 pub const SUBSCRIBER_QUEUE_CAP: I64 = engine.SUBSCRIBER_QUEUE_CAP
 
 // --- replication ---
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type ReplicaLink = replication.ReplicaLink
+pub alias ReplicaLink = replication.ReplicaLink
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type ReplicationManager = replication.ReplicationManager
+pub alias ReplicationManager = replication.ReplicationManager
 pub const MAX_REPL_BACKLOG_BYTES: I64 = replication.MAX_REPL_BACKLOG_BYTES
 pub const REPLICA_QUEUE_CAP: I64 = replication.REPLICA_QUEUE_CAP
 
@@ -136,24 +140,25 @@ pub fun GenerateReplId() -> String {
 
 // --- transport ---
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type RedisTlsConfig = transport.RedisTlsConfig
+pub alias RedisTlsConfig = transport.RedisTlsConfig
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type RedisReplTlsConfig = transport.RedisReplTlsConfig
+pub alias RedisReplTlsConfig = transport.RedisReplTlsConfig
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type RedisConn = transport.RedisConn
+pub alias RedisConn = transport.RedisConn
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type RedisObservability = transport.RedisObservability
+pub alias RedisObservability = transport.RedisObservability
 
 // --- server ---
-pub type AuthRateLimiter = server.AuthRateLimiter
-pub type ServerConfig = server.ServerConfig
-pub type RedisServer = server.RedisServer
+pub alias AuthRateLimiter = server.AuthRateLimiter
+pub alias ServerConfig = server.ServerConfig
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type RespWriteBufferPool = server.RespWriteBufferPool
+pub alias RedisServer = server.RedisServer
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type RespStaticFrames = server.RespStaticFrames
+pub alias RespWriteBufferPool = server.RespWriteBufferPool
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type RespCommandBatch = server.RespCommandBatch
+pub alias RespStaticFrames = server.RespStaticFrames
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias RespCommandBatch = server.RespCommandBatch
 pub const MAX_AUTH_FAILS_PER_WINDOW: I64 = server.MAX_AUTH_FAILS_PER_WINDOW
 pub const AUTH_WINDOW_MS: I64 = server.AUTH_WINDOW_MS
 pub const MAX_TRACKED_AUTH_IPS: I64 = server.MAX_TRACKED_AUTH_IPS
