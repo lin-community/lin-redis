@@ -1,9 +1,9 @@
 //! True `O(log N)` SkipList + HashMap Redis Sorted Set (`ZSet`) with rank spans.
 //!
 //! Ordering strictly matches Redis semantics: ascending by IEEE-754 `score`, breaking ties
-//! lexicographically by raw member bytes (`storage_kit.CompareBytes`).
+//! lexicographically by raw member bytes (`storage.CompareBytes`).
 
-import storage_kit
+import storage
 
 const ZSL_MAX_LEVEL: I64 = 32
 
@@ -43,7 +43,7 @@ fun CompareZKey(scoreA: F64, memberA: String, scoreB: F64, memberB: String) -> I
 	} else if scoreA > scoreB {
 		1
 	} else {
-		storage_kit.CompareBytes(memberA.Bytes(), memberB.Bytes())
+		storage.CompareBytes(memberA.Bytes(), memberB.Bytes())
 	}
 }
 

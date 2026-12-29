@@ -1,9 +1,9 @@
 //! Crash-safe AOF (Append-Only File with torn-tail truncation + `BGREWRITEAOF`) and
-//! `lz4` block-compressed + `storage-kit` `Crc32c`-verified RDB snapshots (`SAVE` / `BGSAVE`).
+//! `lz4` block-compressed + `storage` `Crc32c`-verified RDB snapshots (`SAVE` / `BGSAVE`).
 
 import lin_redis.protocol
 import lz4
-import storage_kit
+import storage
 import std.fs
 
 const RDB_MAGIC: String = "LINRDB01"
@@ -19,7 +19,7 @@ const RDB_TAG_STREAM: U8 = 6u8
 
 fun AppendStrU32(dst: List[U8], s: String) {
 	let raw = s.Bytes()
-	storage_kit.AppendU32LE(dst, raw.Len() as U32)
+	storage.AppendU32LE(dst, raw.Len() as U32)
 	if raw.Len() > 0 {
 		dst.AppendSlice(raw)
 	}
@@ -29,7 +29,7 @@ fun ReadStrU32Checked(data: Slice[U8], off: I64) -> struct(String, I64) ! protoc
 	if off < 0 || data.Len() - off < 4 {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated string length"))
 	}
-	let n = storage_kit.ReadU32LE(data, off) as I64
+	let n = storage.ReadU32LE(data, off) as I64
 	let start = off + 4
 	if n < 0 || n > protocol.MAX_BULK_BYTES || data.Len() - start < n {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated or oversized string payload"))
@@ -46,26 +46,26 @@ fun ReadU32Checked(data: Slice[U8], off: I64) -> U32 ! protocol.RedisErr {
 	if off < 0 || data.Len() - off < 4 {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated U32"))
 	}
-	.Ok(storage_kit.ReadU32LE(data, off))
+	.Ok(storage.ReadU32LE(data, off))
 }
 
 fun ReadU64Checked(data: Slice[U8], off: I64) -> U64 ! protocol.RedisErr {
 	if off < 0 || data.Len() - off < 8 {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated U64"))
 	}
-	.Ok(storage_kit.ReadU64LE(data, off))
+	.Ok(storage.ReadU64LE(data, off))
 }
 
 /// Serializes all live store entries into an `lz4`-compressed, dual-`Crc32c`-protected RDB blob.
 pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 	let items = store.SnapshotAll(nowMs)
 	let raw = List[U8].WithCapacity(256 + items.Len() * 64)
-	storage_kit.AppendU32LE(raw, items.Len() as U32)
+	storage.AppendU32LE(raw, items.Len() as U32)
 	var i: I64 = 0
 	for i < items.Len() {
 		let it = items[i]
 		AppendStrU32(raw, it.key)
-		storage_kit.AppendU64LE(raw, it.entry.expiresAtMs as U64)
+		storage.AppendU64LE(raw, it.entry.expiresAtMs as U64)
 		match it.entry.val {
 			.Str(s) => {
 				raw.Push(RDB_TAG_STR)
@@ -74,7 +74,7 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 			.Hash(hm) => {
 				raw.Push(RDB_TAG_HASH)
 				let ks = hm.Keys()
-				storage_kit.AppendU32LE(raw, ks.Len() as U32)
+				storage.AppendU32LE(raw, ks.Len() as U32)
 				var j: I64 = 0
 				for j < ks.Len() {
 					AppendStrU32(raw, ks[j])
@@ -85,7 +85,7 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 			.List(dq) => {
 				raw.Push(RDB_TAG_LIST)
 				let elems = dq.AllItems()
-				storage_kit.AppendU32LE(raw, elems.Len() as U32)
+				storage.AppendU32LE(raw, elems.Len() as U32)
 				var j: I64 = 0
 				for j < elems.Len() {
 					AppendStrU32(raw, elems[j])
@@ -95,7 +95,7 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 			.Set(sm) => {
 				raw.Push(RDB_TAG_SET)
 				let ks = sm.Keys()
-				storage_kit.AppendU32LE(raw, ks.Len() as U32)
+				storage.AppendU32LE(raw, ks.Len() as U32)
 				var j: I64 = 0
 				for j < ks.Len() {
 					AppendStrU32(raw, ks[j])
@@ -105,27 +105,27 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 			.ZSet(zs) => {
 				raw.Push(RDB_TAG_ZSET)
 				let entries = zs.AllEntries()
-				storage_kit.AppendU32LE(raw, entries.Len() as U32)
+				storage.AppendU32LE(raw, entries.Len() as U32)
 				var j: I64 = 0
 				for j < entries.Len() {
 					AppendStrU32(raw, entries[j].member)
-					storage_kit.AppendU64LE(raw, entries[j].score.ToBits())
+					storage.AppendU64LE(raw, entries[j].score.ToBits())
 					j += 1
 				}
 			}
 			.Stream(sr) => {
 				raw.Push(RDB_TAG_STREAM)
 				let lastId = sr.LastId()
-				storage_kit.AppendU64LE(raw, lastId.ms as U64)
-				storage_kit.AppendU64LE(raw, lastId.seq as U64)
+				storage.AppendU64LE(raw, lastId.ms as U64)
+				storage.AppendU64LE(raw, lastId.seq as U64)
 				let entries = sr.AllEntries()
-				storage_kit.AppendU32LE(raw, entries.Len() as U32)
+				storage.AppendU32LE(raw, entries.Len() as U32)
 				var j: I64 = 0
 				for j < entries.Len() {
 					let en = entries[j]
-					storage_kit.AppendU64LE(raw, en.id.ms as U64)
-					storage_kit.AppendU64LE(raw, en.id.seq as U64)
-					storage_kit.AppendU32LE(raw, en.fields.Len() as U32)
+					storage.AppendU64LE(raw, en.id.ms as U64)
+					storage.AppendU64LE(raw, en.id.seq as U64)
+					storage.AppendU32LE(raw, en.fields.Len() as U32)
 					var fi: I64 = 0
 					for fi < en.fields.Len() {
 						AppendStrU32(raw, en.fields[fi].key)
@@ -140,23 +140,23 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 	}
 
 	let rawSlice = raw.AsSlice()
-	let rawCrc = storage_kit.Crc32c(rawSlice)
+	let rawCrc = storage.Crc32c(rawSlice)
 	let comp = lz4.CompressBlockSlice(rawSlice)
 
 	// Header [0..24]: magic(8) + rawLen(4) + compLen(4) + rawCrc(4) + fileCrc(4)
 	let out = List[U8].WithCapacity(RDB_HEADER_LEN + comp.Len())
 	out.AppendSlice(RDB_MAGIC.Bytes())
-	storage_kit.AppendU32LE(out, rawSlice.Len() as U32)
-	storage_kit.AppendU32LE(out, comp.Len() as U32)
-	storage_kit.AppendU32LE(out, rawCrc)
-	storage_kit.AppendU32LE(out, 0u32) // placeholder for fileCrc
+	storage.AppendU32LE(out, rawSlice.Len() as U32)
+	storage.AppendU32LE(out, comp.Len() as U32)
+	storage.AppendU32LE(out, rawCrc)
+	storage.AppendU32LE(out, 0u32) // placeholder for fileCrc
 	if comp.Len() > 0 {
 		out.AppendSlice(comp.AsSlice())
 	}
 	// Compute fileCrc over header[0..20] + compressed body[24..].
-	var fcrc = storage_kit.Crc32cUpdate(0xFFFFFFFFu32, out.AsSlice()[0..20])
+	var fcrc = storage.Crc32cUpdate(0xFFFFFFFFu32, out.AsSlice()[0..20])
 	if out.Len() > RDB_HEADER_LEN {
-		fcrc = storage_kit.Crc32cUpdate(fcrc, out.AsSlice()[RDB_HEADER_LEN..out.Len()])
+		fcrc = storage.Crc32cUpdate(fcrc, out.AsSlice()[RDB_HEADER_LEN..out.Len()])
 	}
 	let finalCrc = fcrc ^ 0xFFFFFFFFu32
 	out[20] = (finalCrc & 0xFFu32) as U8
@@ -183,9 +183,9 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 	if rawLen < 0 || rawLen > MAX_RDB_RAW_BYTES || compLen < 0 || data.Len() - RDB_HEADER_LEN != compLen {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid length fields"))
 	}
-	var fcrc = storage_kit.Crc32cUpdate(0xFFFFFFFFu32, data[0..20])
+	var fcrc = storage.Crc32cUpdate(0xFFFFFFFFu32, data[0..20])
 	if compLen > 0 {
-		fcrc = storage_kit.Crc32cUpdate(fcrc, data[RDB_HEADER_LEN..data.Len()])
+		fcrc = storage.Crc32cUpdate(fcrc, data[RDB_HEADER_LEN..data.Len()])
 	}
 	let actualFileCrc = fcrc ^ 0xFFFFFFFFu32
 	if actualFileCrc != storedFileCrc {
@@ -203,7 +203,7 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 	if raw.Len() != rawLen {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: decompressed length mismatch"))
 	}
-	let actualRawCrc = storage_kit.Crc32c(raw.AsSlice())
+	let actualRawCrc = storage.Crc32c(raw.AsSlice())
 	if actualRawCrc != storedRawCrc {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: uncompressed payload CRC32C mismatch"))
 	}

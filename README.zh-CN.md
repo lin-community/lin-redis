@@ -4,7 +4,7 @@
 
 **纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能 Redis 兼容服务端（`v0.3.0`）：基于 `smart-socket` 统一 RESP2/RESP3 TCP/TLS 1.3 长连接引擎（`Protocol`、`SharedBytes`、池化写批处理与慢客户端输出缓冲背压保护）、原生 TLS 1.3（含可选 mTLS）监听与节点间加密复制链路（`tls 0.5.0`）、完整 Streams（`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`）、阻塞队列弹出（`BLPOP`/`BRPOP`）、主从 `PSYNC` 全量 RDB + 增量同步与 `READONLY`/`REPLICAOF NO ONE` 故障切换、六大核心数据结构、TTL/LRU、`WATCH`/`MULTI`/`EXEC`、`PUB/SUB`、防崩溃 AOF + `lz4`/`Crc32c` RDB、常数时间 `AUTH`、Prometheus 指标与 OpenTelemetry 链路追踪。**
 
-- **100% 纯安全 Lin**：零 `unsafe`、零 FFI（`std.ffi` / `@Extern` / `@Link`），仅依赖纯 Lin 社区包（`lz4`、`storage-kit`、`prometheus`、`tls`、`otel`、`smart-socket`）。
+- **100% 纯安全 Lin**：零 `unsafe`、零 FFI（`std.ffi` / `@Extern` / `@Link`），仅依赖纯 Lin 社区包（`lz4`、`storage`、`prometheus`、`tls`、`otel`、`smart-socket`）。
 - **可内嵌库 + 极致小单二进制**：可直接内嵌 `lin_redis.RedisStore` / `RedisServer`，也可运行独立 v0.3.0 单二进制。
 
 ## 安装

@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 **Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server (`v0.3.0`) — powered by `smart-socket` unified RESP2/RESP3 TCP/TLS 1.3 (`Protocol`, `SharedBytes`, pooled write batching, slow-client output buffer backpressure protection), native TLS 1.3 (+ optional mTLS) client & inter-node replication links (`tls 0.5.0`), Redis Streams (`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`), blocking list pops (`BLPOP`/`BRPOP`), Master-Replica `PSYNC` full RDB + incremental replication with `READONLY` & `REPLICAOF NO ONE` failover, all 6 data structures, TTL + LRU eviction, `WATCH`/`MULTI`/`EXEC`, `PUB/SUB`, crash-safe AOF + `lz4`/`Crc32c` RDB, constant-time `AUTH`, Prometheus metrics, and OpenTelemetry tracing.**
 
-- **100% Pure Safe Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), built cleanly on pure-Lin community dependencies (`lz4`, `storage-kit`, `prometheus`, `tls`, `otel`, `smart-socket`).
+- **100% Pure Safe Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), built cleanly on pure-Lin community dependencies (`lz4`, `storage`, `prometheus`, `tls`, `otel`, `smart-socket`).
 - **Embeddable Library + Tiny Single Binary**: Embed `lin_redis.RedisStore` / `RedisServer` in any Lin service, or run the standalone `lin-redis` v0.3.0 binary.
 
 ## Installation
@@ -40,7 +40,7 @@ lin-redis/
 | Native TLS 1.3 & OTel | `src/transport/tls_transport.lin` | Fail-closed `RedisTlsConfig` & inter-node `RedisReplTlsConfig` (`certPem`/`keyPem` + optional mTLS `requireClientAuth`/`clientRootCaPem`), `BuildTlsCustomTransport` single-owner `smart-socket` TLS 1.3 adapter, unified `RedisConn` (`Plain | Tls`), and optional zero-overhead OpenTelemetry (`otel`) tracing hooks |
 | 6-Type Store & Eviction | `src/engine/store.lin` | `String`, `Hash`, `List` (`O(1)` circular deque), `Set`, `ZSet`, `Stream`, lazy + periodic TTL expiration, sampled LRU eviction (`maxKeys`/`maxMemoryBytes`), iterative ReDoS-proof Glob (`KEYS` capped at `10,000` + cursor `SCAN`), Prometheus metrics (commands, keys, streams, blocked clients, replication offset/lag, TLS handshakes) |
 | Transactions & `PUB/SUB` | `src/engine/tx_pubsub.lin` | Per-key monotonic versions for atomic `WATCH`/`UNWATCH`/`MULTI`/`EXEC`/`DISCARD`; multi-client `PUBLISH`/`SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE` with `SharedBytes` zero-copy delivery and bounded `smart-socket` backpressure |
-| Persistence (AOF + RDB) | `src/engine/persist.lin` | Crash-safe AOF with automatic torn-tail truncation (`kill -9` safe) + `BGREWRITEAOF` (including Streams); `SAVE`/`BGSAVE` RDB snapshots compressed with `lz4` and protected by dual `storage-kit` `Crc32c` checksums |
+| Persistence (AOF + RDB) | `src/engine/persist.lin` | Crash-safe AOF with automatic torn-tail truncation (`kill -9` safe) + `BGREWRITEAOF` (including Streams); `SAVE`/`BGSAVE` RDB snapshots compressed with `lz4` and protected by dual `storage` `Crc32c` checksums |
 | Unified `smart-socket` Server & CLI | `src/server/smart_redis.lin`, `src/server/server.lin`, `cmd/lin-redis/main.lin` | `smart-socket` `QuickServer[RespCommandBatch]` TCP + TLS 1.3 server (`RespWriteBufferPool`, `RespStaticFrames`, `BackpressurePolicy.CloseSession`, `Monitor()`/`TlsMonitor()`, plus `useSmartSocket: false` compatibility), TLS 1.3 `RunReplicaSyncLoop`, constant-time `AUTH` + per-IP brute-force rate limiting |
 
 ## Quick Start
