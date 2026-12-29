@@ -21,6 +21,7 @@ import tls
 pub const RESP_BUFFER_POOL_MAX_ITEMS: I64 = 64
 pub const RESP_BUFFER_POOL_MAX_CAP: I64 = 65_536
 pub const RESP_MAX_BATCH_COMMANDS: I64 = 64
+pub const RESP_VECTORED_BULK_THRESHOLD: I64 = 256
 
 /// Bounded pool of reusable RESP reply buffers minimizing per-batch heap allocations.
 pub struct RespWriteBufferPool {
@@ -110,6 +111,7 @@ pub struct RespStaticFrames {
 	pub readonlyErr: smart_socket.SharedBytes
 	pub noAuthErr: smart_socket.SharedBytes
 	pub maxClientsErr: smart_socket.SharedBytes
+	pub crlf: smart_socket.SharedBytes
 }
 
 def RespStaticFrames {
@@ -123,6 +125,7 @@ def RespStaticFrames {
 			readonlyErr: smart_socket.SharedBytes.FromString("-READONLY You can't write against a read only replica.\r\n")
 			noAuthErr: smart_socket.SharedBytes.FromString("-NOAUTH Authentication required.\r\n")
 			maxClientsErr: smart_socket.SharedBytes.FromString("-ERR max number of clients reached\r\n")
+			crlf: smart_socket.SharedBytes.FromString("\r\n")
 		}
 	}
 }
@@ -222,6 +225,274 @@ struct SmartRedisSessionState {
 	inReplicaMode: Bool
 }
 
+/// Recursively encodes a RESP2/RESP3 `RespValue` into `segs` (`smart_socket.WriteSegment`),
+/// emitting `$len\r\n` headers and bulk value payloads (`len >= minBulkBytes`) as separate
+/// segments so large `GET`/`MGET`/`LRANGE`/`HGETALL` replies stream via `writev` without
+/// full-payload heap concatenation.
+pub fun AppendRespSegments(
+	segs: List[smart_socket.WriteSegment],
+	cur0: List[U8],
+	val: protocol.RespValue,
+	proto: I64,
+	crlf: smart_socket.SharedBytes,
+	minBulkBytes: I64,
+) -> List[U8] {
+	var cur = cur0
+	match val {
+		.Bulk(s) => {
+			let n = s.Len()
+			if n > 0 && n >= minBulkBytes {
+				cur.Push(b'$')
+				protocol.AppendI64Ascii(cur, n)
+				protocol.AppendCrlf(cur)
+				segs.Push(.Owned(cur))
+				segs.Push(.Shared(smart_socket.SharedBytes.FromString(s)))
+				segs.Push(.Shared(crlf))
+				return List[U8].WithCapacity(64)
+			}
+			protocol.EncodeBulkInto(cur, s)
+			cur
+		}
+		.Array(items) => {
+			cur.Push(b'*')
+			protocol.AppendI64Ascii(cur, items.Len())
+			protocol.AppendCrlf(cur)
+			var i: I64 = 0
+			for i < items.Len() {
+				cur = AppendRespSegments(segs, cur, items[i], proto, crlf, minBulkBytes)
+				i += 1
+			}
+			cur
+		}
+		.Set(items) => {
+			cur.Push(if proto >= 3 { b'~' } else { b'*' })
+			protocol.AppendI64Ascii(cur, items.Len())
+			protocol.AppendCrlf(cur)
+			var i: I64 = 0
+			for i < items.Len() {
+				cur = AppendRespSegments(segs, cur, items[i], proto, crlf, minBulkBytes)
+				i += 1
+			}
+			cur
+		}
+		.Push(items) => {
+			cur.Push(if proto >= 3 { b'>' } else { b'*' })
+			protocol.AppendI64Ascii(cur, items.Len())
+			protocol.AppendCrlf(cur)
+			var i: I64 = 0
+			for i < items.Len() {
+				cur = AppendRespSegments(segs, cur, items[i], proto, crlf, minBulkBytes)
+				i += 1
+			}
+			cur
+		}
+		.Map(pairs) => {
+			if proto >= 3 {
+				cur.Push(b'%')
+				protocol.AppendI64Ascii(cur, pairs.Len())
+			} else {
+				cur.Push(b'*')
+				protocol.AppendI64Ascii(cur, pairs.Len() * 2)
+			}
+			protocol.AppendCrlf(cur)
+			var i: I64 = 0
+			for i < pairs.Len() {
+				cur = AppendRespSegments(segs, cur, pairs[i].key, proto, crlf, minBulkBytes)
+				cur = AppendRespSegments(segs, cur, pairs[i].val, proto, crlf, minBulkBytes)
+				i += 1
+			}
+			cur
+		}
+		other => {
+			protocol.EncodeRespInto(cur, other, proto)
+			cur
+		}
+	}
+}
+
+/// Dispatches `segs` onto `session` using `smart-socket 0.2.3` zero-copy vectored I/O
+/// (`WriteVectoredPair`, `WriteVectoredHeadShared`, or `WriteVectoredSegments`).
+pub fun WriteRespSegments(
+	session: smart_socket.Session,
+	var segs: List[smart_socket.WriteSegment],
+) -> Unit ! smart_socket.SocketError {
+	let n = segs.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	if n == 1 {
+		return match segs[0] {
+			.Owned(b) => {
+				var owned = b
+				session.WriteOwned(var owned)
+			}
+			.Shared(sh) => session.WriteShared(sh)
+		}
+	}
+	if n == 2 {
+		return match .(segs[0], segs[1]) {
+			.(.Owned(a), .Owned(b)) => {
+				var head = a
+				var body = b
+				session.WriteVectoredPair(var head, var body)
+			}
+			.(.Owned(a), .Shared(b)) => {
+				var head = a
+				session.WriteVectoredHeadShared(var head, b)
+			}
+			_ => session.WriteVectoredSegments(var segs)
+		}
+	}
+	session.WriteVectoredSegments(var segs)
+}
+
+/// Sends a single RESP bulk string (`$<len>\r\n` + `payload` + `\r\n`) via zero-copy
+/// `Session.WriteVectoredSegments` without concatenating header, payload, and CRLF.
+pub fun WriteRespBulkVectored(
+	session: smart_socket.Session,
+	payload: smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	let hdr = List[U8].WithCapacity(16)
+	hdr.Push(b'$')
+	protocol.AppendI64Ascii(hdr, payload.Len())
+	protocol.AppendCrlf(hdr)
+	var segs = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(hdr))
+	if payload.Len() > 0 {
+		segs.Push(.Shared(payload))
+	}
+	segs.Push(.Shared(smart_socket.SharedBytes.FromString("\r\n")))
+	WriteRespSegments(session, var segs)
+}
+
+/// Sends an owned header + owned body buffer pair via `Session.WriteVectoredPair`
+/// (used for zero-copy `PSYNC` RDB snapshot / replication delta framing).
+pub fun WriteRespPairVectored(
+	session: smart_socket.Session,
+	var head: List[U8],
+	var body: List[U8],
+) -> Unit ! smart_socket.SocketError {
+	session.WriteVectoredPair(var head, var body)
+}
+
+/// Encodes and writes any RESP2/RESP3 value using zero-copy vectored segments for all non-empty
+/// bulk strings (including multi-bulk `MGET`/`LRANGE` arrays and RESP3 maps).
+pub fun WriteRespValueVectored(
+	session: smart_socket.Session,
+	val: protocol.RespValue,
+	proto: I64,
+) -> Unit ! smart_socket.SocketError {
+	let crlf = smart_socket.SharedBytes.FromString("\r\n")
+	var segs = List[smart_socket.WriteSegment].WithCapacity(6)
+	let tail = AppendRespSegments(segs, List[U8].WithCapacity(64), val, proto, crlf, 1)
+	if tail.Len() > 0 {
+		segs.Push(.Owned(tail))
+	}
+	WriteRespSegments(session, var segs)
+}
+
+fun EstimateVectoredBulkBytes(val: protocol.RespValue, depth: I64) -> I64 {
+	if depth > 4 {
+		return 0
+	}
+	match val {
+		.Bulk(s) => s.Len()
+		.Array(items) => {
+			var sum: I64 = 0
+			var i: I64 = 0
+			for i < items.Len() {
+				sum += EstimateVectoredBulkBytes(items[i], depth + 1)
+				if sum >= RESP_VECTORED_BULK_THRESHOLD {
+					return sum
+				}
+				i += 1
+			}
+			sum
+		}
+		.Set(items) => {
+			var sum: I64 = 0
+			var i: I64 = 0
+			for i < items.Len() {
+				sum += EstimateVectoredBulkBytes(items[i], depth + 1)
+				if sum >= RESP_VECTORED_BULK_THRESHOLD {
+					return sum
+				}
+				i += 1
+			}
+			sum
+		}
+		.Push(items) => {
+			var sum: I64 = 0
+			var i: I64 = 0
+			for i < items.Len() {
+				sum += EstimateVectoredBulkBytes(items[i], depth + 1)
+				if sum >= RESP_VECTORED_BULK_THRESHOLD {
+					return sum
+				}
+				i += 1
+			}
+			sum
+		}
+		.Map(pairs) => {
+			var sum: I64 = 0
+			var i: I64 = 0
+			for i < pairs.Len() {
+				sum += EstimateVectoredBulkBytes(pairs[i].key, depth + 1)
+				sum += EstimateVectoredBulkBytes(pairs[i].val, depth + 1)
+				if sum >= RESP_VECTORED_BULK_THRESHOLD {
+					return sum
+				}
+				i += 1
+			}
+			sum
+		}
+		_ => 0
+	}
+}
+
+fun EmitSmartReply(
+	srv: RedisServer,
+	session: smart_socket.Session,
+	pool: RespWriteBufferPool,
+	statics: RespStaticFrames,
+	aofBatch: List[List[String]],
+	replWireBuf: List[U8],
+	txBuf: List[U8],
+	val: protocol.RespValue,
+	proto: I64,
+) -> Bool {
+	if EstimateVectoredBulkBytes(val, 0) < RESP_VECTORED_BULK_THRESHOLD {
+		protocol.EncodeRespInto(txBuf, val, proto)
+		return true
+	}
+	if aofBatch.Len() > 0 {
+		srv.aof.AppendBatch(aofBatch)
+		aofBatch.Clear()
+	}
+	if replWireBuf.Len() > 0 {
+		srv.repl.PropagateRawSlice(replWireBuf.AsSlice())
+		replWireBuf.Clear()
+	}
+	var segs = List[smart_socket.WriteSegment].WithCapacity(8)
+	var cur = List[U8].WithCapacity(if txBuf.Len() > 0 {
+		txBuf.Len() + 32
+	} else {
+		64
+	})
+	if txBuf.Len() > 0 {
+		cur.AppendSlice(txBuf.AsSlice())
+		txBuf.Clear()
+	}
+	// Use threshold=64 inside multi-bulk replies once vectored mode is engaged so MGET/LRANGE
+	// items avoid payload concatenation into a giant framing buffer.
+	let tail = AppendRespSegments(segs, cur, val, proto, statics.crlf, 64)
+	if tail.Len() > 0 {
+		segs.Push(.Owned(tail))
+	}
+	_ = pool
+	WriteRespSegments(session, var segs).IsOk()
+}
+
 fun FlushSmartSessionBatches(
 	srv: RedisServer,
 	session: smart_socket.Session,
@@ -313,7 +584,10 @@ fun HandleSmartRedisBatch(
 					srv.repl.AddMasterOffsetFast(consumed)
 				}
 			}
-			protocol.EncodeRespInto(txBuf, execRes.0, (*st).proto)
+			if !EmitSmartReply(srv, session, pool, statics, aofBatch, replWireBuf, txBuf, execRes.0, (*st).proto) {
+				session.Close(true)
+				return
+			}
 			continue
 		}
 
@@ -409,7 +683,7 @@ fun HandleSmartRedisBatch(
 			}
 			let helloMap: List[protocol.RespMapPair] = [
 				protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
-				protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.0") },
+				protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.1") },
 				protocol.RespMapPair{ key: .Bulk("proto"); val: .Int((*st).proto) },
 				protocol.RespMapPair{ key: .Bulk("id"); val: .Int((*st).clientId) },
 				protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
@@ -448,7 +722,20 @@ fun HandleSmartRedisBatch(
 		}
 
 		if cmd == "METRICS" {
-			protocol.EncodeRespInto(txBuf, .Bulk(srv.RenderAllMetrics()), (*st).proto)
+			if !EmitSmartReply(
+					srv,
+					session,
+					pool,
+					statics,
+					aofBatch,
+					replWireBuf,
+					txBuf,
+					.Bulk(srv.RenderAllMetrics()),
+					(*st).proto,
+				) {
+				session.Close(true)
+				return
+			}
 			continue
 		}
 
@@ -458,8 +745,8 @@ fun HandleSmartRedisBatch(
 			} else {
 				""
 			}
-			if section == "replication" {
-				protocol.EncodeRespInto(txBuf, .Bulk(srv.repl.RenderInfoSection()), (*st).proto)
+			let infoVal = if section == "replication" {
+				protocol.RespValue.Bulk(srv.repl.RenderInfoSection())
 			} else {
 				let base = match srv.store.Execute(["INFO"], nowMs).0 {
 					.Bulk(s) => s
@@ -468,7 +755,11 @@ fun HandleSmartRedisBatch(
 				let full = base + "# Clients\r\nconnected_clients:" +
 					(*srv.activeConns).Load().ToString() + "\r\nblocked_clients:" +
 					srv.waiters.BlockedCount().ToString() + "\r\n" + srv.repl.RenderInfoSection()
-				protocol.EncodeRespInto(txBuf, .Bulk(full), (*st).proto)
+				protocol.RespValue.Bulk(full)
+			}
+			if !EmitSmartReply(srv, session, pool, statics, aofBatch, replWireBuf, txBuf, infoVal, (*st).proto) {
+				session.Close(true)
+				return
 			}
 			continue
 		}
@@ -553,25 +844,20 @@ fun HandleSmartRedisBatch(
 
 			if canContinue {
 				let hdr = "+CONTINUE " + replId + "\r\n"
-				var out = List[U8].WithCapacity(hdr.Len() + delta.Len())
-				out.AppendSlice(hdr.Bytes())
-				if delta.Len() > 0 {
-					out.AppendSlice(delta.AsSlice())
-				}
-				if session.WriteOwned(var out).IsErr() {
+				var hdrBuf = List[U8].WithCapacity(hdr.Len())
+				hdrBuf.AppendSlice(hdr.Bytes())
+				var deltaOwned = delta
+				if session.WriteVectoredPair(var hdrBuf, var deltaOwned).IsErr() {
 					session.Close(true)
 					return
 				}
 				srv.obs.RecordSpan("redis.replication.psync", "mode", "continue", true)
 			} else {
-				let rdb = engine.EncodeRdbBytes(srv.store, engine.NowMillis())
+				var rdb = engine.EncodeRdbBytes(srv.store, engine.NowMillis())
 				let hdr = "+FULLRESYNC " + replId + " " + curOff.ToString() + "\r\n$" + rdb.Len().ToString() + "\r\n"
-				var out = List[U8].WithCapacity(hdr.Len() + rdb.Len())
-				out.AppendSlice(hdr.Bytes())
-				if rdb.Len() > 0 {
-					out.AppendSlice(rdb.AsSlice())
-				}
-				if session.WriteOwned(var out).IsErr() {
+				var hdrBuf = List[U8].WithCapacity(hdr.Len())
+				hdrBuf.AppendSlice(hdr.Bytes())
+				if session.WriteVectoredPair(var hdrBuf, var rdb).IsErr() {
 					session.Close(true)
 					return
 				}
@@ -741,7 +1027,10 @@ fun HandleSmartRedisBatch(
 					NotifyWaitersAfterWrite(srv, wc)
 					ai += 1
 				}
-				protocol.EncodeRespInto(txBuf, res.0, (*st).proto)
+				if !EmitSmartReply(srv, session, pool, statics, aofBatch, replWireBuf, txBuf, res.0, (*st).proto) {
+					session.Close(true)
+					return
+				}
 			}
 			continue
 		}
@@ -867,7 +1156,10 @@ fun HandleSmartRedisBatch(
 			NotifyWaitersAfterWrite(srv, committed)
 		}
 		srv.obs.RecordSpan("redis.command", "db.operation", cmd, true)
-		protocol.EncodeRespInto(txBuf, execRes.0, (*st).proto)
+		if !EmitSmartReply(srv, session, pool, statics, aofBatch, replWireBuf, txBuf, execRes.0, (*st).proto) {
+			session.Close(true)
+			return
+		}
 	}
 
 	if !FlushSmartSessionBatches(srv, session, pool, aofBatch, replWireBuf, txBuf) {

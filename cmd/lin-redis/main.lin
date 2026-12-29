@@ -1,8 +1,8 @@
-//! Standalone single-binary RESP2/RESP3 Redis-compatible server CLI for `lin-redis` (v0.3.0).
+//! Standalone single-binary RESP2/RESP3 Redis-compatible server CLI for `lin-redis` (v0.3.1).
 //!
 //! Usage:
 //!   lin-redis [--listen 127.0.0.1:6379] [--data /path/to/dir] [--requirepass secret]
-//!             [--maxkeys 100000] [--maxmem 67108864] [--aof] [--max-conns 512]
+//!             [--maxkeys 100000] [--maxmem 64MiB|67108864] [--memory-limit 512MiB] [--aof] [--max-conns 512]
 //!             [--tls-listen 127.0.0.1:6380 --tls-cert cert.pem --tls-key key.pem
 //!              [--tls-ca ca.pem] [--tls-require-client-cert]]
 //!             [--replicaof host port] [--masterauth secret]
@@ -20,6 +20,7 @@ pub fun Main() -> I64 {
 	var tlsKeyPath = ""
 	var tlsCaPath = ""
 	var tlsRequireClientCert = false
+	var memoryLimitSpec = os.LookupEnv("LIN_REDIS_MEMORY_LIMIT") ?? ""
 
 	var i: I64 = 1
 	for i < args.Len() {
@@ -47,11 +48,22 @@ pub fun Main() -> I64 {
 			}
 			i += 2
 		} else if a == "--maxmem" && i + 1 < args.Len() {
-			if let .Some(n) = I64.Parse(args[i + 1]) {
-				if n >= 0 {
-					cfg.maxMemoryBytes = n
+			match lin_redis.ParseMemoryLimitBytes(args[i + 1]) {
+				.Ok(n) => {
+					if n >= 0 && n < lin_redis.MEMORY_LIMIT_UNLIMITED {
+						cfg.maxMemoryBytes = n
+					} else {
+						cfg.maxMemoryBytes = 0
+					}
+				}
+				.Err(e) => {
+					Println("lin-redis: invalid --maxmem: " + e.ToString())
+					return 1
 				}
 			}
+			i += 2
+		} else if a == "--memory-limit" && i + 1 < args.Len() {
+			memoryLimitSpec = args[i + 1]
 			i += 2
 		} else if a == "--max-conns" && i + 1 < args.Len() {
 			if let .Some(n) = I64.Parse(args[i + 1]) {
@@ -133,6 +145,15 @@ pub fun Main() -> I64 {
 		}
 	}
 
+	let memRep = match lin_redis.ConfigureRuntimeAndStoreMemoryLimit(memoryLimitSpec, cfg.maxMemoryBytes) {
+		.Ok(r) => r
+		.Err(e) => {
+			Println("lin-redis: invalid memory limit: " + e.ToString())
+			return 1
+		}
+	}
+	cfg.maxMemoryBytes = memRep.effectiveStoreMaxMemoryBytes
+
 	let srv = match lin_redis.RedisServer.Bind(cfg) {
 		.Ok(s) => s
 		.Err(e) => {
@@ -151,8 +172,14 @@ pub fun Main() -> I64 {
 		"open"
 	}
 	let aofMode = if cfg.enableAof { "on" } else { "off" }
-	var msg = "lin-redis v0.3.0 listening on redis://" + cfg.listenAddr + " (port=" +
+	var msg = "lin-redis v0.3.1 listening on redis://" + cfg.listenAddr + " (port=" +
 		(srv.Port() as I64).ToString() + ", auth=" + authMode + ", aof=" + aofMode
+	if memRep.applied {
+		msg = msg + ", memlimit=" + memRep.limitBytes.ToString() + "B(" + memRep.source + ")"
+	}
+	if cfg.maxMemoryBytes > 0 {
+		msg = msg + ", maxmem=" + cfg.maxMemoryBytes.ToString() + "B"
+	}
 	if srv.TlsPort() > 0u16 {
 		msg = msg + ", tls=rediss://" + tlsListen + "(port=" + (srv.TlsPort() as I64).ToString() + ")"
 	}

@@ -1,0 +1,342 @@
+//! Tests for `lin-redis 0.3.1` zero-copy vectored RESP2/RESP3 bulk & multi-bulk (`MGET`/`LRANGE`)
+//! responses (`smart-socket 0.2.3` `WriteVectoredPair`/`WriteVectoredSegments`) and cooperative
+//! container GC soft memory limit (`std.runtime.SetMemoryLimit` / `LIN_MEMLIMIT` + Redis `maxmemory`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import smart_socket
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@Test
+pub fun TestV031MemoryLimitAndMaxMemoryCooperation(t: ^testing.Test) {
+	let orig = CurrentMemoryLimitBytes()
+	defer {
+		_ = ApplyMemoryLimitBytes(orig)
+	}
+
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("512MiB")), 512 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("1GiB")), 1024 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("67108864")), 67_108_864)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("off")), MEMORY_LIMIT_UNLIMITED)
+	t.Assert(ParseMemoryLimitBytes("").IsErr())
+	t.Assert(ParseMemoryLimitBytes("-10MiB").IsErr())
+	t.Assert(ParseMemoryLimitBytes("77YB").IsErr())
+
+	// 1. Explicit container memory limit (512MiB) with maxmemory=0 derives 75% (384MiB) Redis LRU budget!
+	let r1 = t.AssertOk(ConfigureRuntimeAndStoreMemoryLimit("512MiB", 0))
+	t.Equal(r1.limitBytes, 512 * 1024 * 1024)
+	t.Equal(r1.effectiveStoreMaxMemoryBytes, 384 * 1024 * 1024)
+	if SupportsMemoryLimit() {
+		t.Assert(r1.applied)
+		t.Equal(r1.source, "config")
+		t.Equal(CurrentMemoryLimitBytes(), 512 * 1024 * 1024)
+	}
+
+	// 2. Explicit container memory limit (256MiB) caps oversized --maxmem (512MiB) to 85% so LRU evicts before OOM!
+	let r2 = t.AssertOk(ConfigureRuntimeAndStoreMemoryLimit("256MiB", 512 * 1024 * 1024))
+	t.Equal(r2.limitBytes, 256 * 1024 * 1024)
+	t.Equal(r2.effectiveStoreMaxMemoryBytes, 256 * 1024 * 1024 / 100 * 85 + 256 * 1024 * 1024 % 100 * 85 / 100)
+
+	// 3. Explicit container memory limit (512MiB) preserves smaller explicit --maxmem (128MiB).
+	let r3 = t.AssertOk(ConfigureRuntimeAndStoreMemoryLimit("512MiB", 128 * 1024 * 1024))
+	t.Equal(r3.effectiveStoreMaxMemoryBytes, 128 * 1024 * 1024)
+
+	// 4. --maxmem (64MiB) without explicit memory limit derives cooperative GC soft limit (64MiB + 16MiB = 80MiB).
+	let r4 = t.AssertOk(ConfigureRuntimeAndStoreMemoryLimit("", 64 * 1024 * 1024))
+	t.Equal(r4.effectiveStoreMaxMemoryBytes, 64 * 1024 * 1024)
+	if r4.source == "derived:maxmemory" {
+		t.Equal(r4.limitBytes, 80 * 1024 * 1024)
+		if SupportsMemoryLimit() {
+			t.Equal(CurrentMemoryLimitBytes(), 80 * 1024 * 1024)
+		}
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV031AppendRespSegmentsMatchesEncodeRespInto(t: ^testing.Test) {
+	let crlf = smart_socket.SharedBytes.FromString("\r\n")
+	let bigA = StringBuilder.WithCapacity(512)
+	let bigB = StringBuilder.WithCapacity(512)
+	var i: I64 = 0
+	for i < 512 {
+		bigA.AppendByte(b'A')
+		bigB.AppendByte(b'B')
+		i += 1
+	}
+	let sA = bigA.Build()
+	let sB = bigB.Build()
+
+	let val = RespValue.Array([
+		.Bulk(sA),
+		.Null,
+		.Bulk(sB),
+		.Int(42),
+		.Map([
+			RespMapPair{ key: .Bulk("k1"); val: .Bulk(sA) },
+			RespMapPair{ key: .Bulk("k2"); val: .Bool(true) },
+		]),
+	])
+
+	// Verify both RESP2 and RESP3 produce byte-for-byte identical output with multi-segment vectored layout.
+	var proto: I64 = 2
+	for proto <= 3 {
+		let segs = List[smart_socket.WriteSegment].WithCapacity(16)
+		let tail = AppendRespSegments(segs, List[U8].WithCapacity(64), val, proto, crlf, 64)
+		if tail.Len() > 0 {
+			segs.Push(.Owned(tail))
+		}
+		// 3 large bulks (sA, sB, sA) each emit header + shared payload + shared CRLF -> >= 9 segments!
+		t.Assert(segs.Len() >= 9, "expected >= 9 vectored segments for multi-bulk RESP value")
+
+		let vecFlat = List[U8].WithCapacity(2048)
+		var si: I64 = 0
+		for si < segs.Len() {
+			vecFlat.AppendSlice(segs[si].AsSlice())
+			si += 1
+		}
+		let refFlat = List[U8].WithCapacity(2048)
+		EncodeRespInto(refFlat, val, proto)
+
+		t.Equal(vecFlat.Len(), refFlat.Len())
+		var bi: I64 = 0
+		for bi < vecFlat.Len() {
+			if vecFlat[bi] != refFlat[bi] {
+				t.Fail("RESP" + proto.ToString() + " vectored mismatch at offset " + bi.ToString())
+				return
+			}
+			bi += 1
+		}
+		proto += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun ReadOneRespTcp(t: ^testing.Test, var conn: net.TcpStream, rx: List[U8], var pos: I64) -> RespValue {
+	for true {
+		match ParseRespValue(rx.AsSlice(), pos, 0) {
+			.Ok(.Some(pr)) => {
+				pos += pr.1
+				return pr.0
+			}
+			.Ok(.None) => {
+				let n = t.AssertOk(conn.Read(rx, 8192))
+				if n <= 0 {
+					t.Fail("unexpected EOF reading RESP reply")
+					return .Null
+				}
+			}
+			.Err(e) => {
+				t.Fail("RESP decode error: " + e.ToString())
+				return .Null
+			}
+		}
+	}
+	.Null
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun SendRedisCmdTcp(t: ^testing.Test, var conn: net.TcpStream, args: List[String]) {
+	let buf = List[U8].WithCapacity(256)
+	EncodeCommandInto(buf, args)
+	var off: I64 = 0
+	for off < buf.Len() {
+		let w = t.AssertOk(conn.Write(buf.AsSlice()[off..buf.Len()]))
+		off += w
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+pub fun TestV031LoopbackVectoredBulkMgetLrangeAndResp3(t: ^testing.Test) {
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	let srv = t.AssertOk(RedisServer.Bind(cfg))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()))
+	var conn = t.AssertOk(net.TcpStream.Connect(addr))
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(5_000))
+
+	let rx = List[U8].WithCapacity(65_536)
+	var pos: I64 = 0
+
+	// 1. Switch to RESP3 via HELLO 3
+	SendRedisCmdTcp(t, var conn, ["HELLO", "3"])
+	match ReadOneRespTcp(t, var conn, rx, var pos) {
+		.Map(pairs) => t.Assert(pairs.Len() >= 4)
+		_ => t.Fail("expected RESP3 Map from HELLO 3")
+	}
+
+	// 2. Large 32KiB single-bulk SET / GET (exercising zero-copy vectored bulk response!)
+	let sb32k = StringBuilder.WithCapacity(32_768)
+	var i: I64 = 0
+	for i < 32_768 {
+		sb32k.AppendByte((b'a' as I64 + i % 26) as U8)
+		i += 1
+	}
+	let big32k = sb32k.Build()
+	SendRedisCmdTcp(t, var conn, ["SET", "big:32k", big32k])
+	match ReadOneRespTcp(t, var conn, rx, var pos) {
+		.SimpleString(s) => t.Equal(s, "OK")
+		_ => t.Fail("expected +OK for SET big:32k")
+	}
+	SendRedisCmdTcp(t, var conn, ["GET", "big:32k"])
+	match ReadOneRespTcp(t, var conn, rx, var pos) {
+		.Bulk(got) => {
+			t.Equal(got.Len(), 32_768)
+			t.Equal(got, big32k)
+		}
+		_ => t.Fail("expected 32KiB Bulk from GET big:32k")
+	}
+
+	// 3. MGET across 6 x 2KiB keys + 1 missing key (RESP3 Null `_`) via multi-segment vectored Array!
+	let mgetCmd: List[String] = ["MGET"]
+	let expectedVals = List[String].WithCapacity(6)
+	var k: I64 = 0
+	for k < 6 {
+		let sb = StringBuilder.WithCapacity(2048)
+		var j: I64 = 0
+		for j < 2048 {
+			sb.AppendByte((b'A' as I64 + (k + j) % 26) as U8)
+			j += 1
+		}
+		let v = sb.Build()
+		expectedVals.Push(v)
+		let keyName = "mget:k" + k.ToString()
+		SendRedisCmdTcp(t, var conn, ["SET", keyName, v])
+		_ = ReadOneRespTcp(t, var conn, rx, var pos)
+		mgetCmd.Push(keyName)
+		k += 1
+	}
+	mgetCmd.Push("mget:missing")
+	SendRedisCmdTcp(t, var conn, mgetCmd)
+	match ReadOneRespTcp(t, var conn, rx, var pos) {
+		.Array(items) => {
+			t.Equal(items.Len(), 7)
+			var m: I64 = 0
+			for m < 6 {
+				match items[m] {
+					.Bulk(got) => t.Equal(got, expectedVals[m])
+					_ => t.Fail("expected Bulk in MGET at index " + m.ToString())
+				}
+				m += 1
+			}
+			match items[6] {
+				.Null => {}
+				_ => t.Fail("expected RESP3 Null for missing MGET key")
+			}
+		}
+		_ => t.Fail("expected Array from MGET")
+	}
+
+	// 4. LRANGE across 8 x 1KiB list elements via multi-segment vectored Array!
+	let rpushCmd: List[String] = ["RPUSH", "vec:list"]
+	let listVals = List[String].WithCapacity(8)
+	var li: I64 = 0
+	for li < 8 {
+		let sb = StringBuilder.WithCapacity(1024)
+		var j: I64 = 0
+		for j < 1024 {
+			sb.AppendByte((b'0' as I64 + (li + j) % 10) as U8)
+			j += 1
+		}
+		let item = sb.Build()
+		listVals.Push(item)
+		rpushCmd.Push(item)
+		li += 1
+	}
+	SendRedisCmdTcp(t, var conn, rpushCmd)
+	match ReadOneRespTcp(t, var conn, rx, var pos) {
+		.Int(n) => t.Equal(n, 8)
+		_ => t.Fail("expected :8 from RPUSH")
+	}
+	SendRedisCmdTcp(t, var conn, ["LRANGE", "vec:list", "0", "-1"])
+	match ReadOneRespTcp(t, var conn, rx, var pos) {
+		.Array(items) => {
+			t.Equal(items.Len(), 8)
+			var m: I64 = 0
+			for m < 8 {
+				match items[m] {
+					.Bulk(got) => t.Equal(got, listVals[m])
+					_ => t.Fail("expected Bulk in LRANGE at index " + m.ToString())
+				}
+				m += 1
+			}
+		}
+		_ => t.Fail("expected Array from LRANGE")
+	}
+
+	// 5. Direct loopback check of WriteRespBulkVectored, WriteRespPairVectored, and WriteRespValueVectored
+	let rawProto = smart_socket.Protocol[U8]{
+		decode: (var rb) => {
+			if rb.ReadableLen() < 1 {
+				return .Ok(.None)
+			}
+			let b = rb.ReadableSlice()[0]
+			rb.Consume(1)
+			.Ok(.Some(b))
+		}
+		encode: (b, var out) => {
+			out.Push(b)
+			.Ok(.())
+		}
+	}
+	let rawProc = smart_socket.MessageProcessor[U8]{
+		process: (sess, cmd) => {
+			if cmd == b'1' {
+				_ = WriteRespBulkVectored(sess, smart_socket.SharedBytes.FromString("vectored-bulk-ok"))
+			} else if cmd == b'2' {
+				var head = List[U8].WithCapacity(16)
+				head.AppendSlice("$11\r\n".Bytes())
+				var body = List[U8].WithCapacity(16)
+				body.AppendSlice("pair-stream\r\n".Bytes())
+				_ = WriteRespPairVectored(sess, var head, var body)
+			} else if cmd == b'3' {
+				_ = WriteRespValueVectored(
+					sess,
+					.Map([
+						RespMapPair{ key: .Bulk("mode"); val: .Bulk("vectored") },
+						RespMapPair{ key: .Bulk("items"); val: .Int(2) },
+					]),
+					3,
+				)
+			}
+		}
+		onStateEvent: (_s, _ev) => {}
+	}
+	var rawSrv = smart_socket.QuickServer[U8].New(rawProto, rawProc)
+	t.Assert(rawSrv.Listen("127.0.0.1", 0u16).IsOk())
+	t.Assert(rawSrv.Start().IsOk())
+	defer rawSrv.Shutdown()
+
+	let rAddr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + (rawSrv.Port() as I64).ToString()))
+	var rConn = t.AssertOk(net.TcpStream.Connect(rAddr))
+	defer rConn.Close()
+	rConn.SetReadTimeout(time.Duration.FromMillis(4_000))
+	let rrx = List[U8].WithCapacity(512)
+	var rpos: I64 = 0
+
+	_ = t.AssertOk(rConn.Write(b"1"))
+	match ReadOneRespTcp(t, var rConn, rrx, var rpos) {
+		.Bulk(s) => t.Equal(s, "vectored-bulk-ok")
+		_ => t.Fail("expected Bulk from WriteRespBulkVectored")
+	}
+
+	_ = t.AssertOk(rConn.Write(b"2"))
+	match ReadOneRespTcp(t, var rConn, rrx, var rpos) {
+		.Bulk(s) => t.Equal(s, "pair-stream")
+		_ => t.Fail("expected Bulk from WriteRespPairVectored")
+	}
+
+	_ = t.AssertOk(rConn.Write(b"3"))
+	match ReadOneRespTcp(t, var rConn, rrx, var rpos) {
+		.Map(pairs) => t.Equal(pairs.Len(), 2)
+		_ => t.Fail("expected RESP3 Map from WriteRespValueVectored")
+	}
+}

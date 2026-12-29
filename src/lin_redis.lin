@@ -116,9 +116,29 @@ pub alias RESP_BUFFER_POOL_MAX_ITEMS = server.RESP_BUFFER_POOL_MAX_ITEMS
 pub alias RESP_BUFFER_POOL_MAX_CAP = server.RESP_BUFFER_POOL_MAX_CAP
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub alias RESP_MAX_BATCH_COMMANDS = server.RESP_MAX_BATCH_COMMANDS
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias RESP_VECTORED_BULK_THRESHOLD = server.RESP_VECTORED_BULK_THRESHOLD
 pub alias VerifyAuthPassword = server.VerifyAuthPassword
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub alias NewRespBatchProtocol = server.NewRespBatchProtocol
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias AppendRespSegments = server.AppendRespSegments
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias WriteRespSegments = server.WriteRespSegments
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias WriteRespBulkVectored = server.WriteRespBulkVectored
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias WriteRespPairVectored = server.WriteRespPairVectored
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias WriteRespValueVectored = server.WriteRespValueVectored
+pub alias MEMORY_LIMIT_UNLIMITED = server.MEMORY_LIMIT_UNLIMITED
+pub alias MemoryLimitReport = server.MemoryLimitReport
+pub alias ParseMemoryLimitBytes = server.ParseMemoryLimitBytes
+pub alias SupportsMemoryLimit = server.SupportsMemoryLimit
+pub alias CurrentMemoryLimitBytes = server.CurrentMemoryLimitBytes
+pub alias ApplyMemoryLimitBytes = server.ApplyMemoryLimitBytes
+pub alias ApplyMemoryLimit = server.ApplyMemoryLimit
+pub alias ConfigureRuntimeAndStoreMemoryLimit = server.ConfigureRuntimeAndStoreMemoryLimit
 @When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
 pub alias SignalShutdownGuard = server.SignalShutdownGuard
 @When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))

@@ -850,7 +850,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I6
 						}
 						let helloMap: List[protocol.RespMapPair] = [
 							protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
-							protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.0") },
+							protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.1") },
 							protocol.RespMapPair{ key: .Bulk("proto"); val: .Int(proto) },
 							protocol.RespMapPair{ key: .Bulk("id"); val: .Int(clientId) },
 							protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
