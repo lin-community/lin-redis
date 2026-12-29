@@ -1,16 +1,25 @@
-//! Standalone single-binary RESP2/RESP3 Redis-compatible server CLI for `lin-redis`.
+//! Standalone single-binary RESP2/RESP3 Redis-compatible server CLI for `lin-redis` (v0.2.0).
 //!
 //! Usage:
 //!   lin-redis [--listen 127.0.0.1:6379] [--data /path/to/dir] [--requirepass secret]
 //!             [--maxkeys 100000] [--maxmem 67108864] [--aof] [--max-conns 512]
+//!             [--tls-listen 127.0.0.1:6380 --tls-cert cert.pem --tls-key key.pem
+//!              [--tls-ca ca.pem] [--tls-require-client-cert]]
+//!             [--replicaof host port] [--masterauth secret]
 
 import lin_redis
+import std.fs
 import std.os
 import std.strings
 
 pub fun Main() -> I64 {
 	let args = os.Args()
 	var cfg = lin_redis.ServerConfig.Default()
+	var tlsListen = ""
+	var tlsCertPath = ""
+	var tlsKeyPath = ""
+	var tlsCaPath = ""
+	var tlsRequireClientCert = false
 
 	var i: I64 = 1
 	for i < args.Len() {
@@ -23,6 +32,9 @@ pub fun Main() -> I64 {
 			i += 2
 		} else if a == "--requirepass" && i + 1 < args.Len() {
 			cfg.requirePass = args[i + 1]
+			i += 2
+		} else if a == "--masterauth" && i + 1 < args.Len() {
+			cfg.masterAuth = args[i + 1]
 			i += 2
 		} else if a == "--aof" {
 			cfg.enableAof = true
@@ -48,8 +60,76 @@ pub fun Main() -> I64 {
 				}
 			}
 			i += 2
+		} else if a == "--tls-listen" && i + 1 < args.Len() {
+			tlsListen = args[i + 1]
+			i += 2
+		} else if a == "--tls-cert" && i + 1 < args.Len() {
+			tlsCertPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-key" && i + 1 < args.Len() {
+			tlsKeyPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-ca" && i + 1 < args.Len() {
+			tlsCaPath = args[i + 1]
+			i += 2
+		} else if a == "--tls-require-client-cert" {
+			tlsRequireClientCert = true
+			i += 1
+		} else if a == "--replicaof" && i + 2 < args.Len() {
+			cfg.replicaOfHost = args[i + 1]
+			if let .Some(p) = I64.Parse(args[i + 2]) {
+				if p >= 1 && p <= 65535 {
+					cfg.replicaOfPort = p
+				} else {
+					Println("lin-redis: invalid --replicaof port")
+					return 1
+				}
+			} else {
+				Println("lin-redis: invalid --replicaof port")
+				return 1
+			}
+			i += 3
 		} else {
 			i += 1
+		}
+	}
+
+	if tlsListen.Len() > 0 || tlsCertPath.Len() > 0 || tlsKeyPath.Len() > 0 ||
+			tlsCaPath.Len() > 0 || tlsRequireClientCert {
+		if tlsListen.Len() == 0 || tlsCertPath.Len() == 0 || tlsKeyPath.Len() == 0 {
+			Println("lin-redis: TLS fail-closed: --tls-listen, --tls-cert, and --tls-key must all be provided")
+			return 1
+		}
+		let certPem = match fs.ReadText(tlsCertPath) {
+			.Ok(s) => s
+			.Err(e) => {
+				Println("lin-redis: failed to read --tls-cert: " + e.ToString())
+				return 1
+			}
+		}
+		let keyPem = match fs.ReadText(tlsKeyPath) {
+			.Ok(s) => s
+			.Err(e) => {
+				Println("lin-redis: failed to read --tls-key: " + e.ToString())
+				return 1
+			}
+		}
+		var caPem = ""
+		if tlsCaPath.Len() > 0 {
+			caPem = match fs.ReadText(tlsCaPath) {
+				.Ok(s) => s
+				.Err(e) => {
+					Println("lin-redis: failed to read --tls-ca: " + e.ToString())
+					return 1
+				}
+			}
+		}
+		cfg.tls = lin_redis.RedisTlsConfig{
+			listenAddr: tlsListen
+			certPem: certPem
+			keyPem: keyPem
+			requireClientAuth: tlsRequireClientCert
+			clientRootCaPem: caPem
 		}
 	}
 
@@ -66,8 +146,13 @@ pub fun Main() -> I64 {
 		"open"
 	}
 	let aofMode = if cfg.enableAof { "on" } else { "off" }
-	Println("lin-redis listening on redis://" + cfg.listenAddr + " (port=" +
-		(srv.Port() as I64).ToString() + ", auth=" + authMode + ", aof=" + aofMode + ")")
+	var msg = "lin-redis v0.2.0 listening on redis://" + cfg.listenAddr + " (port=" +
+		(srv.Port() as I64).ToString() + ", auth=" + authMode + ", aof=" + aofMode
+	if srv.TlsPort() > 0u16 {
+		msg = msg + ", tls=rediss://" + tlsListen + "(port=" + (srv.TlsPort() as I64).ToString() + ")"
+	}
+	msg = msg + ")"
+	Println(msg)
 	srv.ServeLoop()
 	0
 }

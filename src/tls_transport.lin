@@ -1,0 +1,194 @@
+//! Native TLS 1.3 (+ optional mTLS) transport wrapper and optional OpenTelemetry (`otel`)
+//! tracing hook for `lin-redis`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import otel
+import std.net
+import std.time
+import tls
+
+/// Validated TLS 1.3 (+ optional mTLS) credential configuration for `RedisServer`.
+pub struct RedisTlsConfig {
+	pub listenAddr: String = ""
+	pub certPem: String = ""
+	pub keyPem: String = ""
+	pub requireClientAuth: Bool = false
+	pub clientRootCaPem: String = ""
+	pub alpnProtocols: List[String] = ["redis"]
+}
+
+def RedisTlsConfig {
+	pub fun Disabled() -> RedisTlsConfig {
+		RedisTlsConfig{}
+	}
+
+	pub fun IsEnabled(self) -> Bool {
+		self.listenAddr.Len() > 0 || self.certPem.Len() > 0 || self.keyPem.Len() > 0 ||
+			self.requireClientAuth || self.clientRootCaPem.Len() > 0
+	}
+
+	/// Strictly validates TLS 1.3 & optional mTLS PEM credentials (fail-closed on any partial
+	/// config, invalid PEM, or `requireClientAuth` without valid client CA certificates).
+	pub fun BuildValidatedServerConfig(self) -> tls.TlsServerConfig ! RedisErr {
+		if self.listenAddr.Len() == 0 {
+			return .Err(RedisErr.New("ERR", "TLS credentials provided without tlsListenAddr"))
+		}
+		if self.certPem.Len() == 0 || self.keyPem.Len() == 0 {
+			return .Err(RedisErr.New("ERR", "TLS requires both certPem and keyPem"))
+		}
+		var cfg = match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(RedisErr.New("ERR", "invalid TLS server PEM: " + e))
+		}
+		if self.requireClientAuth {
+			if self.clientRootCaPem.Len() == 0 {
+				return .Err(RedisErr.New("ERR", "TLS requireClientAuth requires clientRootCaPem"))
+			}
+			let cas = match tls.ParseX509PemBundle(self.clientRootCaPem) {
+				.Ok(cs) => cs
+				.Err(e) => return .Err(RedisErr.New("ERR", "invalid TLS clientRootCaPem: " + e))
+			}
+			if cas.Len() == 0 {
+				return .Err(RedisErr.New("ERR", "TLS clientRootCaPem contains no certificates"))
+			}
+			cfg.requireClientAuth = true
+			cfg.clientRootCaPem = self.clientRootCaPem
+		}
+		cfg.alpnProtocols = self.alpnProtocols
+		.Ok(cfg)
+	}
+}
+
+/// Unified client transport abstracting plain TCP and native TLS 1.3 connections with zero
+/// overhead on the plain TCP pipeline hot path.
+pub enum RedisConn {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+def RedisConn {
+	pub fun IsTls(self) -> Bool {
+		match self {
+			.Plain(_) => false
+			.Tls(_) => true
+		}
+	}
+
+	pub fun PeerIp(self) -> String {
+		match self {
+			.Plain(s) => match s.PeerAddr() {
+				.Ok(a) => a.ip.ToString()
+				.Err(_) => "unknown"
+			}
+			.Tls(_) => "tls-peer"
+		}
+	}
+
+	pub fun ConfigureTimeouts(var self, readMs: I64, writeMs: I64) {
+		match *self {
+			.Plain(s) => {
+				var st = s
+				_ = st.SetNoDelay(true)
+				st.SetReadTimeout(time.Duration.FromMillis(readMs))
+				st.SetWriteTimeout(time.Duration.FromMillis(writeMs))
+				*self = .Plain(st)
+			}
+			.Tls(s) => {
+				var st = s
+				st.SetReadTimeout(time.Duration.FromMillis(readMs))
+				st.SetWriteTimeout(time.Duration.FromMillis(writeMs))
+				*self = .Tls(st)
+			}
+		}
+	}
+
+	pub fun ReadInto(var self, dst: List[U8], maxBytes: I64) -> I64 ! String {
+		match *self {
+			.Plain(s) => {
+				var st = s
+				let res = st.Read(dst, maxBytes)
+				*self = .Plain(st)
+				match res {
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(e.ToString())
+				}
+			}
+			.Tls(s) => {
+				var st = s
+				let res = st.Read(maxBytes)
+				*self = .Tls(st)
+				match res {
+					.Ok(chunk) => {
+						if chunk.Len() > 0 {
+							dst.AppendSlice(chunk.AsSlice())
+						}
+						.Ok(chunk.Len())
+					}
+					.Err(e) => .Err(e)
+				}
+			}
+		}
+	}
+
+	pub fun WriteAll(var self, data: Slice[U8]) -> Bool {
+		match *self {
+			.Plain(s) => {
+				var st = s
+				let ok = WriteAllRedis(var st, data)
+				*self = .Plain(st)
+				ok
+			}
+			.Tls(s) => {
+				var st = s
+				let buf = List[U8].WithCapacity(data.Len())
+				if data.Len() > 0 {
+					buf.AppendSlice(data)
+				}
+				let res = st.WriteAll(buf)
+				*self = .Tls(st)
+				res.IsOk()
+			}
+		}
+	}
+
+	pub fun Close(var self) {
+		match *self {
+			.Plain(s) => {
+				var st = s
+				st.Close()
+			}
+			.Tls(s) => {
+				var st = s
+				st.Close()
+			}
+		}
+	}
+}
+
+/// Optional zero-overhead OpenTelemetry (`otel`) tracing hook for `lin-redis`.
+/// When disabled (`tracer: .None`), command execution pays zero allocation cost.
+pub struct RedisObservability {
+	pub tracer: ?otel.Tracer
+}
+
+def RedisObservability {
+	pub fun Disabled() -> RedisObservability {
+		RedisObservability{ tracer: .None }
+	}
+
+	pub fun FromProvider(provider: otel.TracerProvider) -> RedisObservability {
+		RedisObservability{ tracer: .Some(provider.Tracer("lin-redis")) }
+	}
+
+	pub fun RecordSpan(self, name: String, attrKey: String, attrVal: String, ok: Bool) {
+		if let .Some(tr) = self.tracer {
+			let sp = tr.StartSpan(name)
+			sp.SetAttribute(otel.Attribute.Str(attrKey, attrVal))
+			if !ok {
+				sp.SetStatus(otel.SpanStatus.Error("error"))
+			}
+			sp.End()
+		}
+	}
+}

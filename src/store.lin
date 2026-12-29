@@ -339,6 +339,7 @@ pub enum EntryValue {
 	List(ListDeque)
 	Set(Map[String, Bool])
 	ZSet(ZSet)
+	Stream(RedisStream)
 }
 
 def EntryValue {
@@ -349,6 +350,7 @@ def EntryValue {
 			.List(_) => "list"
 			.Set(_) => "set"
 			.ZSet(_) => "zset"
+			.Stream(_) => "stream"
 		}
 	}
 }
@@ -384,8 +386,15 @@ pub struct RedisMetrics {
 	pub evictionsTotal: prometheus.Counter
 	pub expiredTotal: prometheus.Counter
 	pub authFailuresTotal: prometheus.Counter
+	pub tlsHandshakesTotal: prometheus.Counter
+	pub tlsHandshakeErrorsTotal: prometheus.Counter
 	pub keysGauge: prometheus.Gauge
 	pub clientsGauge: prometheus.Gauge
+	pub streamEntriesGauge: prometheus.Gauge
+	pub blockedClientsGauge: prometheus.Gauge
+	pub replicationOffsetGauge: prometheus.Gauge
+	pub replicationLagGauge: prometheus.Gauge
+	pub connectedReplicasGauge: prometheus.Gauge
 }
 
 fun NewRedisMetrics() -> RedisMetrics {
@@ -409,11 +418,39 @@ fun NewRedisMetrics() -> RedisMetrics {
 		.Ok(c) => c
 		.Err(_) => panic "counter init failed"
 	}
+	let tlsHs = match reg.Counter("lin_redis_tls_handshakes_total", "Total TLS 1.3 handshakes completed") {
+		.Ok(c) => c
+		.Err(_) => panic "counter init failed"
+	}
+	let tlsHsErr = match reg.Counter("lin_redis_tls_handshake_errors_total", "Total TLS 1.3 handshake failures") {
+		.Ok(c) => c
+		.Err(_) => panic "counter init failed"
+	}
 	let keysG = match reg.Gauge("lin_redis_keys_current", "Current live key count") {
 		.Ok(g) => g
 		.Err(_) => panic "gauge init failed"
 	}
 	let cliG = match reg.Gauge("lin_redis_connected_clients", "Current connected TCP clients") {
+		.Ok(g) => g
+		.Err(_) => panic "gauge init failed"
+	}
+	let streamG = match reg.Gauge("lin_redis_stream_entries_current", "Total live entries across all Redis Streams") {
+		.Ok(g) => g
+		.Err(_) => panic "gauge init failed"
+	}
+	let blockedG = match reg.Gauge("lin_redis_blocked_clients", "Current clients blocked on BLPOP/BRPOP/XREAD") {
+		.Ok(g) => g
+		.Err(_) => panic "gauge init failed"
+	}
+	let replOffG = match reg.Gauge("lin_redis_replication_offset", "Current replication byte offset") {
+		.Ok(g) => g
+		.Err(_) => panic "gauge init failed"
+	}
+	let replLagG = match reg.Gauge("lin_redis_replication_lag_bytes", "Maximum replication lag across connected replicas in bytes") {
+		.Ok(g) => g
+		.Err(_) => panic "gauge init failed"
+	}
+	let replCntG = match reg.Gauge("lin_redis_connected_replicas", "Current connected replication followers") {
 		.Ok(g) => g
 		.Err(_) => panic "gauge init failed"
 	}
@@ -423,8 +460,15 @@ fun NewRedisMetrics() -> RedisMetrics {
 		evictionsTotal: evicts
 		expiredTotal: expired
 		authFailuresTotal: authFail
+		tlsHandshakesTotal: tlsHs
+		tlsHandshakeErrorsTotal: tlsHsErr
 		keysGauge: keysG
 		clientsGauge: cliG
+		streamEntriesGauge: streamG
+		blockedClientsGauge: blockedG
+		replicationOffsetGauge: replOffG
+		replicationLagGauge: replLagG
+		connectedReplicasGauge: replCntG
 	}
 }
 
@@ -456,6 +500,7 @@ fun EstimateEntryBytes(key: String, val: EntryValue) -> I64 {
 		.List(l) => total += l.Len() * 32
 		.Set(s) => total += s.Len() * 32
 		.ZSet(z) => total += z.Len() * 64
+		.Stream(sr) => total += sr.Len() * 96
 	}
 	total
 }
@@ -510,6 +555,19 @@ def RedisStore {
 		self.lock.Lock()
 		let st = self.inner
 		(*st).metrics.keysGauge.Set((*st).data.Len() as F64)
+		var streamEntries: I64 = 0
+		let ks = (*st).data.Keys()
+		var ki: I64 = 0
+		for ki < ks.Len() {
+			if let .Some(e) = (*st).data.Get(ks[ki]) {
+				match e.val {
+					.Stream(sr) => streamEntries += sr.Len()
+					_ => {}
+				}
+			}
+			ki += 1
+		}
+		(*st).metrics.streamEntriesGauge.Set(streamEntries as F64)
 		let txt = (*st).metrics.registry.Render()
 		self.lock.Unlock()
 		txt
@@ -1127,7 +1185,7 @@ def RedisStore {
 			return self.CmdScanLocked(args, nowMs)
 		}
 		if cmd == "INFO" {
-			let info = "# Server\r\nredis_version:7.2.0-lin-redis\r\nlin_redis_version:0.1.0\r\n# Stats\r\ntotal_commands_processed:" +
+			let info = "# Server\r\nredis_version:7.2.0-lin-redis\r\nlin_redis_version:0.2.0\r\n# Stats\r\ntotal_commands_processed:" +
 				(*st).commandsProcessed.ToString() + "\r\nevicted_keys:" +
 				(*st).evictionCount.ToString() + "\r\nexpired_keys:" +
 				(*st).expiredCount.ToString() + "\r\n# Keyspace\r\ndb0:keys=" +
@@ -1135,7 +1193,7 @@ def RedisStore {
 			return .(.Bulk(info), false)
 		}
 
-		// Hash / List / Set / ZSet dispatch.
+		// Hash / List / Set / ZSet / Stream dispatch.
 		if cmd.StartsWith("H") {
 			return self.CmdHashLocked(cmd, args, nowMs)
 		}
@@ -1147,6 +1205,9 @@ def RedisStore {
 		}
 		if cmd.StartsWith("Z") {
 			return self.CmdZSetLocked(cmd, args, nowMs)
+		}
+		if cmd.StartsWith("X") {
+			return self.CmdStreamLocked(cmd, args, nowMs)
 		}
 
 		.(.Error("ERR unknown command '" + args[0] + "'"), false)
@@ -2278,4 +2339,426 @@ def RedisStore {
 		}
 		.(.Error("ERR unknown command '" + args[0] + "'"), false)
 	}
+
+	// --- STREAM Commands (XADD, XLEN, XRANGE, XREVRANGE, XDEL, XTRIM, XREAD) ---
+
+	fun CmdStreamLocked(self, cmd: String, args: List[String], nowMs: I64) -> struct(RespValue, Bool) {
+		let st = self.inner
+		if cmd == "XADD" {
+			if args.Len() < 5 {
+				return .(.Error("ERR wrong number of arguments for 'xadd' command"), false)
+			}
+			let key = args[1]
+			var pos: I64 = 2
+			var maxLen: I64 = -1
+			if pos < args.Len() && args[pos].ToAsciiUpper() == "MAXLEN" {
+				pos += 1
+				if pos < args.Len() && (args[pos] == "~" || args[pos] == "=") {
+					pos += 1
+				}
+				if pos >= args.Len() {
+					return .(.Error("ERR syntax error"), false)
+				}
+				maxLen = match I64.Parse(args[pos]) {
+					.Some(n) => if n >= 0 {
+						n
+					} else {
+						return .(.Error("ERR The MAXLEN argument must be >= 0."), false)
+					}
+					.None => return .(.Error("ERR value is not an integer or out of range"), false)
+				}
+				pos += 1
+			}
+			if pos >= args.Len() {
+				return .(.Error("ERR wrong number of arguments for 'xadd' command"), false)
+			}
+			let idSpec = args[pos]
+			pos += 1
+			let rem = args.Len() - pos
+			if rem < 2 || rem % 2 != 0 {
+				return .(.Error("ERR wrong number of arguments for 'xadd' command"), false)
+			}
+			if rem / 2 > MAX_STREAM_FIELDS_PER_ENTRY {
+				return .(.Error("ERR too many fields in XADD entry"), false)
+			}
+			var expMs: I64 = 0
+			let sr = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => RedisStream.New()
+				.Some(e) => {
+					expMs = e.expiresAtMs
+					match e.val {
+						.Stream(s) => s
+						_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+					}
+				}
+			}
+			let fields = List[StreamField].WithCapacity(rem / 2)
+			for pos < args.Len() {
+				fields.Push(StreamField{ key: args[pos]; val: args[pos + 1] })
+				pos += 2
+			}
+			match sr.Add(idSpec, fields, nowMs, maxLen) {
+				.Ok(newId) => {
+					RedisStore.PutEntryLocked(st, key, .Stream(sr), expMs, nowMs)
+					return .(.Bulk(newId.ToString()), true)
+				}
+				.Err(e) => return .(.Error(e.ToString()), false)
+			}
+		}
+		if cmd == "XLEN" {
+			if args.Len() != 2 {
+				return .(.Error("ERR wrong number of arguments for 'xlen' command"), false)
+			}
+			return match RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+				.None => .(.Int(0), false)
+				.Some(e) => match e.val {
+					.Stream(s) => .(.Int(s.Len()), false)
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "XRANGE" || cmd == "XREVRANGE" {
+			if args.Len() != 4 && args.Len() != 6 {
+				return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+			}
+			var count: I64 = -1
+			if args.Len() == 6 {
+				if args[4].ToAsciiUpper() != "COUNT" {
+					return .(.Error("ERR syntax error"), false)
+				}
+				count = match I64.Parse(args[5]) {
+					.Some(n) => if n >= 0 {
+						n
+					} else {
+						return .(.Error("ERR count must be >= 0"), false)
+					}
+					.None => return .(.Error("ERR value is not an integer or out of range"), false)
+				}
+			}
+			let entries = match RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+				.None => return .(.Array([]), false)
+				.Some(e) => match e.val {
+					.Stream(sr) => {
+						if cmd == "XRANGE" {
+							let lo = match StreamId.ParseRangeBound(args[2], false) {
+								.Some(p) => p
+								.None => return .(.Error("ERR Invalid stream ID specified as stream command argument"), false)
+							}
+							let hi = match StreamId.ParseRangeBound(args[3], true) {
+								.Some(p) => p
+								.None => return .(.Error("ERR Invalid stream ID specified as stream command argument"), false)
+							}
+							sr.Range(lo.0, lo.1, hi.0, hi.1, count)
+						} else {
+							let hi = match StreamId.ParseRangeBound(args[2], true) {
+								.Some(p) => p
+								.None => return .(.Error("ERR Invalid stream ID specified as stream command argument"), false)
+							}
+							let lo = match StreamId.ParseRangeBound(args[3], false) {
+								.Some(p) => p
+								.None => return .(.Error("ERR Invalid stream ID specified as stream command argument"), false)
+							}
+							sr.RevRange(hi.0, hi.1, lo.0, lo.1, count)
+						}
+					}
+					_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+			let out = List[RespValue].WithCapacity(entries.Len())
+			var i: I64 = 0
+			for i < entries.Len() {
+				out.Push(entries[i].ToResp())
+				i += 1
+			}
+			return .(.Array(out), false)
+		}
+		if cmd == "XDEL" {
+			if args.Len() < 3 {
+				return .(.Error("ERR wrong number of arguments for 'xdel' command"), false)
+			}
+			let ids = List[StreamId].WithCapacity(args.Len() - 2)
+			var i: I64 = 2
+			for i < args.Len() {
+				match StreamId.ParseExact(args[i]) {
+					.Some(id) => ids.Push(id)
+					.None => return .(.Error("ERR Invalid stream ID specified as stream command argument"), false)
+				}
+				i += 1
+			}
+			let e = match RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+				.Some(v) => v
+				.None => return .(.Int(0), false)
+			}
+			let sr = match e.val {
+				.Stream(s) => s
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			let deleted = sr.DeleteIds(ids)
+			if deleted > 0 {
+				RedisStore.PutEntryLocked(st, args[1], .Stream(sr), e.expiresAtMs, nowMs)
+			}
+			return .(.Int(deleted), deleted > 0)
+		}
+		if cmd == "XTRIM" {
+			if args.Len() < 4 || args.Len() > 5 {
+				return .(.Error("ERR wrong number of arguments for 'xtrim' command"), false)
+			}
+			if args[2].ToAsciiUpper() != "MAXLEN" {
+				return .(.Error("ERR syntax error"), false)
+			}
+			var pos: I64 = 3
+			if args[pos] == "~" || args[pos] == "=" {
+				pos += 1
+			}
+			if pos != args.Len() - 1 {
+				return .(.Error("ERR syntax error"), false)
+			}
+			let threshold = match I64.Parse(args[pos]) {
+				.Some(n) => if n >= 0 {
+					n
+				} else {
+					return .(.Error("ERR The MAXLEN argument must be >= 0."), false)
+				}
+				.None => return .(.Error("ERR value is not an integer or out of range"), false)
+			}
+			let e = match RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+				.Some(v) => v
+				.None => return .(.Int(0), false)
+			}
+			let sr = match e.val {
+				.Stream(s) => s
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			let trimmed = sr.TrimMaxLen(threshold)
+			if trimmed > 0 {
+				RedisStore.PutEntryLocked(st, args[1], .Stream(sr), e.expiresAtMs, nowMs)
+			}
+			return .(.Int(trimmed), trimmed > 0)
+		}
+		if cmd == "XREAD" {
+			let parsed = match ParseXReadArgs(args) {
+				.Ok(p) => p
+				.Err(e) => return .(.Error(e.ToString()), false)
+			}
+			let resolved = match self.ResolveStreamIdsLocked(parsed.keys, parsed.rawIds, nowMs) {
+				.Ok(ids) => ids
+				.Err(e) => return .(.Error(e.ToString()), false)
+			}
+			return match self.ReadStreamsLocked(parsed.keys, resolved, parsed.count, nowMs) {
+				.Ok(.Some(resp)) => .(resp, false)
+				.Ok(.None) => .(.Null, false)
+				.Err(e) => .(.Error(e.ToString()), false)
+			}
+		}
+		.(.Error("ERR unknown command '" + args[0] + "'"), false)
+	}
+
+	fun ResolveStreamIdsLocked(
+		self,
+		keys: List[String],
+		rawIds: List[String],
+		nowMs: I64,
+	) -> List[StreamId] ! RedisErr {
+		let st = self.inner
+		let out = List[StreamId].WithCapacity(keys.Len())
+		var i: I64 = 0
+		for i < keys.Len() {
+			let raw = rawIds[i]
+			if raw == "$" {
+				match RedisStore.GetLiveEntryLocked(st, keys[i], nowMs) {
+					.None => out.Push(StreamId.Zero())
+					.Some(e) => match e.val {
+						.Stream(sr) => out.Push(sr.LastId())
+						_ => return .Err(RedisErr.New("WRONGTYPE", "Operation against a key holding the wrong kind of value"))
+					}
+				}
+			} else {
+				match StreamId.ParseExact(raw) {
+					.Some(id) => out.Push(id)
+					.None => return .Err(RedisErr.New("ERR", "Invalid stream ID specified as stream command argument"))
+				}
+			}
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	fun ReadStreamsLocked(
+		self,
+		keys: List[String],
+		afterIds: List[StreamId],
+		count: I64,
+		nowMs: I64,
+	) -> ?RespValue ! RedisErr {
+		let st = self.inner
+		let resStreams: List[RespValue] = []
+		var i: I64 = 0
+		for i < keys.Len() {
+			match RedisStore.GetLiveEntryLocked(st, keys[i], nowMs) {
+				.None => {}
+				.Some(e) => match e.val {
+					.Stream(sr) => {
+						let rows = sr.ReadAfter(afterIds[i], count)
+						if rows.Len() > 0 {
+							let rList = List[RespValue].WithCapacity(rows.Len())
+							var j: I64 = 0
+							for j < rows.Len() {
+								rList.Push(rows[j].ToResp())
+								j += 1
+							}
+							resStreams.Push(.Array([.Bulk(keys[i]), .Array(rList)]))
+						}
+					}
+					_ => return .Err(RedisErr.New("WRONGTYPE", "Operation against a key holding the wrong kind of value"))
+				}
+			}
+			i += 1
+		}
+		if resStreams.Len() == 0 {
+			return .Ok(.None)
+		}
+		.Ok(.Some(.Array(resStreams)))
+	}
+
+	/// Resolves `$` IDs under store lock before entering `XREAD BLOCK` wait loop.
+	pub fun ResolveStreamIds(self, keys: List[String], rawIds: List[String], nowMs: I64) -> List[StreamId] ! RedisErr {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		self.ResolveStreamIdsLocked(keys, rawIds, nowMs)
+	}
+
+	/// Attempts non-blocking `XREAD` using pre-resolved `StreamId` thresholds.
+	pub fun TryReadStreams(
+		self,
+		keys: List[String],
+		afterIds: List[StreamId],
+		count: I64,
+		nowMs: I64,
+	) -> ?RespValue ! RedisErr {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		self.ReadStreamsLocked(keys, afterIds, count, nowMs)
+	}
+
+	/// Atomically attempts to pop one element from the first non-empty list in `keys`
+	/// (left-to-right priority for `BLPOP` / `BRPOP`).
+	pub fun TryPopListKeys(self, keys: List[String], fromLeft: Bool, nowMs: I64) -> ?struct(String, String) ! RedisErr {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		var i: I64 = 0
+		for i < keys.Len() {
+			let key = keys[i]
+			if let .Some(e) = RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				let dq = match e.val {
+					.List(l) => l
+					_ => return .Err(RedisErr.New("WRONGTYPE", "Operation against a key holding the wrong kind of value"))
+				}
+				let item = if fromLeft {
+					dq.PopLeft()
+				} else {
+					dq.PopRight()
+				}
+				if let .Some(val) = item {
+					if dq.Len() == 0 {
+						_ = RedisStore.DeleteKeyLocked(st, key)
+					} else {
+						RedisStore.PutEntryLocked(st, key, .List(dq), e.expiresAtMs, nowMs)
+					}
+					return .Ok(.Some(.(key, val)))
+				}
+			}
+			i += 1
+		}
+		.Ok(.None)
+	}
+}
+
+/// Parsed `XREAD [COUNT n] [BLOCK ms] STREAMS k1 ... id1 ...` arguments.
+pub struct ParsedXRead {
+	pub count: I64
+	pub hasBlock: Bool
+	pub blockMs: I64
+	pub keys: List[String]
+	pub rawIds: List[String]
+}
+
+/// Parses `XREAD` arguments strictly, validating `COUNT`, `BLOCK`, and equal `key`/`id` counts.
+pub fun ParseXReadArgs(args: List[String]) -> ParsedXRead ! RedisErr {
+	if args.Len() < 4 {
+		return .Err(RedisErr.New("ERR", "wrong number of arguments for 'xread' command"))
+	}
+	var count: I64 = -1
+	var hasBlock = false
+	var blockMs: I64 = 0
+	var pos: I64 = 1
+	var foundStreams = false
+	for pos < args.Len() {
+		let tok = args[pos].ToAsciiUpper()
+		if tok == "COUNT" && pos + 1 < args.Len() {
+			count = match I64.Parse(args[pos + 1]) {
+				.Some(n) => if n >= 0 {
+					n
+				} else {
+					return .Err(RedisErr.New("ERR", "COUNT must be >= 0"))
+				}
+				.None => return .Err(RedisErr.New("ERR", "value is not an integer or out of range"))
+			}
+			pos += 2
+		} else if tok == "BLOCK" && pos + 1 < args.Len() {
+			hasBlock = true
+			blockMs = match I64.Parse(args[pos + 1]) {
+				.Some(n) => if n >= 0 {
+					n
+				} else {
+					return .Err(RedisErr.New("ERR", "timeout is negative"))
+				}
+				.None => return .Err(RedisErr.New("ERR", "timeout is not an integer or out of range"))
+			}
+			pos += 2
+		} else if tok == "STREAMS" {
+			foundStreams = true
+			pos += 1
+			break
+		} else {
+			return .Err(RedisErr.New("ERR", "syntax error"))
+		}
+	}
+	if !foundStreams {
+		return .Err(RedisErr.New("ERR", "syntax error: missing STREAMS keyword"))
+	}
+	let rem = args.Len() - pos
+	if rem < 2 || rem % 2 != 0 {
+		return .Err(RedisErr.New("ERR", "Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified."))
+	}
+	let half = rem / 2
+	let keys = List[String].WithCapacity(half)
+	let rawIds = List[String].WithCapacity(half)
+	var i: I64 = 0
+	for i < half {
+		keys.Push(args[pos + i])
+		rawIds.Push(args[pos + half + i])
+		i += 1
+	}
+	.Ok(ParsedXRead{
+		count: count
+		hasBlock: hasBlock
+		blockMs: blockMs
+		keys: keys
+		rawIds: rawIds
+	})
+}
+
+/// Returns `true` if `cmd` (already uppercased) mutates store state (used for replica `READONLY` guard).
+pub fun IsMutatingRedisCommand(cmd: String) -> Bool {
+	cmd == "SET" || cmd == "MSET" || cmd == "SETEX" || cmd == "PSETEX" || cmd == "SETNX" ||
+		cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY" ||
+		cmd == "INCRBYFLOAT" || cmd == "APPEND" || cmd == "DEL" || cmd == "UNLINK" ||
+		cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "EXPIREAT" || cmd == "PEXPIREAT" ||
+		cmd == "PERSIST" || cmd == "RENAME" || cmd == "FLUSHDB" || cmd == "FLUSHALL" ||
+		cmd == "HSET" || cmd == "HMSET" || cmd == "HDEL" || cmd == "HINCRBY" || cmd == "LPUSH" ||
+		cmd == "RPUSH" || cmd == "LPOP" || cmd == "RPOP" || cmd == "BLPOP" || cmd == "BRPOP" ||
+		cmd == "LSET" || cmd == "LTRIM" || cmd == "SADD" || cmd == "SREM" || cmd == "SPOP" ||
+		cmd == "ZADD" || cmd == "ZREM" || cmd == "ZINCRBY" || cmd == "ZPOPMIN" ||
+		cmd == "ZPOPMAX" || cmd == "XADD" || cmd == "XDEL" || cmd == "XTRIM"
 }

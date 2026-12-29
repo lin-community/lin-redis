@@ -2,22 +2,25 @@
 
 [English](README.md)
 
-**纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能 Redis 兼容服务端：完整支持 5 大数据结构（含带秩跨度的 `O(log N)` 跳表 `ZSet` 与 `O(1)` 环形双端队列 `List`）、管线化批执行（`58.5万+ GET/s`、`53.0万+ SET/s`）、TTL 与有界 LRU 淘汰、乐观锁 `WATCH`/`MULTI`/`EXEC`、实时 `PUB/SUB`、防崩溃 AOF 与 `lz4`/`Crc32c` RDB 快照、常数时间 `AUTH`（含爆破限速）及 Prometheus 指标。**
+**纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能 Redis 兼容服务端（v0.2.0）：原生 TLS 1.3（含可选 mTLS）、完整 Streams（`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`）、阻塞队列弹出（`BLPOP`/`BRPOP`）、主从 `PSYNC` 全量 RDB + 增量同步与 `READONLY`/`REPLICAOF NO ONE` 故障切换、五大核心数据结构（含 `O(log N)` 跳表 `ZSet` 与 `O(1)` 环形双端队列 `List`）、管线化批执行（`57.4万+ GET/s`、`45.7万+ SET/s`）、TTL/LRU、`WATCH`/`MULTI`/`EXEC`、`PUB/SUB`、防崩溃 AOF + `lz4`/`Crc32c` RDB、常数时间 `AUTH`、Prometheus 指标与 OpenTelemetry 链路追踪。**
 
-- **100% 纯安全 Lin**：零 `unsafe`、零 FFI（`std.ffi` / `@Extern` / `@Link`），仅依赖 L1/L2 纯 Lin 包（`lz4`、`storage-kit`、`prometheus`）。
-- **可内嵌库 + 极致小单二进制**：可直接内嵌 `lin_redis.RedisStore` / `RedisServer`，也可运行独立单二进制（macOS `--strip` **`1.8 MB`**，**`x86_64-linux --no-libc --strip` 静态 ELF64 仅 `1.4 MB`**，空载 RSS 仅 **`2.8 MiB`**）。
+- **100% 纯安全 Lin**：零 `unsafe`、零 FFI（`std.ffi` / `@Extern` / `@Link`），仅依赖纯 Lin 社区包（`lz4`、`storage-kit`、`prometheus`、`tls`、`otel`）。
+- **可内嵌库 + 极致小单二进制**：可直接内嵌 `lin_redis.RedisStore` / `RedisServer`，也可运行独立 v0.2.0 单二进制（macOS arm64 `--opt speed --strip` **`3.3 MiB`**，空载 RSS 仅 **`3.75 MiB`**）。
 
-## 架构与核心模块
+## 架构与核心模块（v0.2.0）
 
 | 模块 | 文件 | 核心能力 |
 | :--- | :--- | :--- |
-| RESP2/RESP3 管线编解码 | `src/resp.lin` | 零多余分配 `ParseCommandFrameInto`（多块 + Inline + 高频动词驻留）、完整递归 RESP2/RESP3（`+`/`-`/`:`/`$`/`*`/`_`/`#`/`,`/`%`/`~`/`>`）编解码，强制防 OOM 硬上限（`MAX_BULK_BYTES = 16 MiB`、`MAX_ARRAY_LEN = 65536`、`MAX_NESTING_DEPTH = 16`、`MAX_PIPELINE_BUF = 32 MiB`） |
-| 跳表有序集合 (`ZSet`) | `src/zset.lin` | `O(log N)` 索引跳表（最大 32 层、每层秩跨度、双向底层链表）+ `O(1)` 分数哈希表，完整支持 `ZADD`（`NX`/`XX`/`GT`/`LT`/`CH`）、`ZREM`、`ZSCORE`、`ZRANK`/`ZREVRANK`、`ZRANGE`/`ZREVRANGE`、`ZRANGEBYSCORE`、`ZINCRBY`、`ZCARD`、`ZCOUNT`、`ZPOPMIN`/`ZPOPMAX` |
-| 五大数据结构与淘汰 | `src/store.lin` | `String`、`Hash`、`List`（`O(1)` 环形双端队列）、`Set`（`SUNION`/`SINTER`/`SDIFF`/`SPOP`）、`ZSet`，惰性+后台定时 TTL 过期、采样近似 LRU 淘汰（`maxKeys`/`maxMemoryBytes`）、非递归防 ReDoS Glob（`KEYS` 硬限 `10,000` + 游标 `SCAN`）、Prometheus 指标 |
-| 乐观事务与实时 `PUB/SUB` | `src/tx_pubsub.lin` | 每键单调版本号驱动原子 `WATCH`/`UNWATCH`/`MULTI`/`EXEC`/`DISCARD`；多客户端 `PUBLISH`/`SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE`，每订阅者有界 `256` 帧队列防慢消费者 OOM，按协议自动输出 RESP2 数组或 RESP3 `>` Push |
-| 持久化（AOF + RDB） | `src/persist.lin` | 防崩溃 AOF（重启自动截断 `kill -9` 半条撕裂尾）+ `BGREWRITEAOF`；`SAVE`/`BGSAVE` 采用 `lz4` 压缩 + 双重 `storage-kit` `Crc32c` 校验（1-bit 篡改立即拒载） |
-| 管线服务端与常数时间 `AUTH` | `src/server.lin` | 多连接 `TcpListener` 批读批写 Pipeline 服务端、`HELLO 2|3 [AUTH user pass]`、常数时间 `AUTH`（`crypto.ConstantTimeEq` + `crypto.Zeroize()`）+ 单 IP 失败限速（10 秒内 10 次） |
-| 独立单二进制 CLI | `cmd/lin-redis/main.lin` | 命令行服务端入口（`[[bin]] name = "lin-redis"`） |
+| RESP2/RESP3 管线编解码 | `src/resp.lin` | 零多余分配 `ParseCommandFrameInto`（多块 + Inline + 高频动词驻留）、完整递归 RESP2/RESP3 编解码，强制防 OOM 硬上限（`16 MiB` Bulk、`65,536` 数组、`16` 层嵌套、`32 MiB` 管线缓冲） |
+| 跳表有序集合 (`ZSet`) | `src/zset.lin` | `O(log N)` 索引跳表（最大 32 层、秩跨度、双向底层链表）+ `O(1)` 分数哈希表，完整支持 `ZADD`/`ZREM`/`ZSCORE`/`ZRANK`/`ZRANGE`/`ZRANGEBYSCORE`/`ZINCRBY`/`ZCARD`/`ZCOUNT`/`ZPOPMIN`/`ZPOPMAX` |
+| Redis Streams | `src/stream.lin` | 严格单调 `<ms>-<seq>` 自动生成（`*`）与显式 ID 校验、`XADD`（`MAXLEN`）、`XLEN`、`XRANGE`、`XREVRANGE`、`XDEL`、`XTRIM MAXLEN`、`XREAD [COUNT n] [BLOCK ms] STREAMS ...`，完整接入 RDB（`RDB_TAG_STREAM`）与 AOF 重写持久化 |
+| 阻塞队列唤醒中心 | `src/waiters.lin` | `--race` 无竞态 FIFO 等待者注册表，基于 `Channel.RecvTimeoutMs` 实现 `BLPOP`/`BRPOP` 与 `XREAD BLOCK`（`LPUSH`/`RPUSH`/`XADD` 即时唤醒、多键优先级、精确超时、零多余定时器协程） |
+| 主从 `PSYNC` 复制 | `src/replication.lin` | 40 位十六进制 CSPRNG 复制 ID、原子单调复制偏移、O(1) 1 MiB 环形积压缓冲（支持 `+CONTINUE` 增量续传与 `+FULLRESYNC` LZ4 RDB 全量同步 + 实时增量 RESP 流）、`REPLCONF ACK` 心跳、`ROLE`、`INFO replication`、从节点默认 `READONLY` 与 `REPLICAOF NO ONE` 提升主节点 |
+| 原生 TLS 1.3 与 OTel | `src/tls_transport.lin` | Fail-closed `RedisTlsConfig`（校验证书/私钥及 `requireClientAuth => clientRootCaPem`）、统一 `RedisConn`（`Plain | Tls`）与零开销可选 OpenTelemetry（`otel`）链路追踪钩子 |
+| 六大数据结构与淘汰 | `src/store.lin` | `String`、`Hash`、`List`、`Set`、`ZSet`、`Stream`，惰性+后台 TTL 过期、采样 LRU 淘汰、非递归防 ReDoS Glob、Prometheus 指标（命令数、键数、Stream 条数、阻塞客户端数、复制偏移/延迟、TLS 握手） |
+| 乐观事务与实时 `PUB/SUB` | `src/tx_pubsub.lin` | 每键单调版本号驱动原子 `WATCH`/`MULTI`/`EXEC`/`DISCARD`；多客户端 `PUBLISH`/`SUBSCRIBE`/`PSUBSCRIBE`，有界 `256` 帧队列防慢消费者 OOM |
+| 持久化（AOF + RDB） | `src/persist.lin` | 防崩溃 AOF（自动截断 `kill -9` 半条撕裂尾）+ `BGREWRITEAOF`（含 Stream）；`SAVE`/`BGSAVE` `lz4` 压缩 + 双重 `Crc32c` 校验 |
+| 管线服务端与 CLI | `src/server.lin`, `cmd/lin-redis/main.lin` | 多连接 TCP + TLS 1.3 服务端，支持 `--tls-listen`/`--tls-cert`/`--tls-key`/`--tls-ca`/`--tls-require-client-cert`、`--replicaof`/`--masterauth`、常数时间 `AUTH` 与单 IP 爆破限速 |
 
 ## 快速开始
 
@@ -27,13 +30,22 @@
 # 编译单二进制
 lin build cmd/lin-redis --opt speed --strip -o lin-redis
 
-# 启动带 AUTH 认证、AOF/RDB 持久化与 LRU 上限的服务端
+# 启动带 AUTH 认证、AOF/RDB 持久化与可选 TLS 1.3 / mTLS 的服务端
 ./lin-redis \
   --listen 127.0.0.1:6379 \
+  --tls-listen 127.0.0.1:6380 \
+  --tls-cert server.crt --tls-key server.key \
+  --tls-ca client-ca.crt --tls-require-client-cert \
   --data ./redis-data \
   --aof \
   --requirepass 'change-me-strong-secret' \
   --maxkeys 100000
+
+# 启动只读从节点同步主节点
+./lin-redis \
+  --listen 127.0.0.1:6381 \
+  --replicaof 127.0.0.1 6379 \
+  --masterauth 'change-me-strong-secret'
 ```
 
 ### 2. 作为嵌入式缓存库使用
@@ -64,11 +76,20 @@ pub fun Main() -> I64 {
   - `PUB/SUB` 对每个订阅者设置 `256` 帧有界缓冲，慢消费者丢帧不阻塞发布者且不 OOM。
   - RDB 快照采用双重 `Crc32c` 校验（1-bit 篡改必拒），AOF 重启安全截断半条撕裂尾。
 - **诚实定界**：
-  - 聚焦单机高吞吐缓存、队列、排行榜与发布订阅；Redis Cluster 分片、Streams（`XADD`/`XREAD`）、Lua 脚本与阻塞队列弹出（`BLPOP`）不在 v0.1 MVP 范围内。
+  - 聚焦单机与主从架构的高吞吐缓存、Streams、阻塞队列、排行榜与发布订阅（支持 TCP 与原生 TLS 1.3/mTLS）；Redis Cluster 槽位分片与内嵌 Lua 脚本仍在 v0.2 范围之外。
 
 ## 基准测试与真实外部压测
 
 实测环境：Apple Silicon · `lin 0.22.0-dev` · `--opt speed`。
+
+### v0.2.0 发布二进制、`SIGKILL` 恢复与 `-c 50 -P 16` 管线压测（`node v24.24.0`）
+
+- **单二进制体积（`--opt speed --strip`，`aarch64-macos`）**：**`3.3 MiB`**（`3,489,860 bytes`）
+- **内存占用**：空载 RSS **`3.75 MiB`**（`3,840 KiB`）· 50 并发管线压测（102,400 次请求）后 RSS **`15.70 MiB`**（`16,080 KiB`）
+- **崩溃恢复（`SIGKILL`）**：实测 RDB（`dump.linrdb` LZ4+CRC32C）+ `SAVE` 后 AOF 追加 + Redis Streams（`XADD`）经 `kill -9` 强杀重启 100% 完好恢复。
+- **`-c 50 -P 16` 管线回归压测（`0` 错误）**：
+  - **SET（`51,200` 次）**：**`457,934 ops/s`**，**P50 `1.56 ms`**，**P99 `3.83 ms`**
+  - **GET（`51,200` 次）**：**`574,739 ops/s`**，**P50 `1.22 ms`**，**P99 `3.04 ms`**
 
 ### 微基准测试（`lin bench --samples 5 --compare p3_redis_base`）
 

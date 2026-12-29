@@ -1,0 +1,411 @@
+//! Redis Streams core data structure (`XADD`, `XRANGE`, `XREVRANGE`, `XLEN`, `XREAD`, `XDEL`, `XTRIM`)
+//! with strictly monotonic `<ms>-<seq>` ID generation/validation, bounded `MAXLEN` trimming,
+//! and exact RDB/AOF persistence roundtrip support.
+
+import std.strings
+
+pub const MAX_STREAM_FIELDS_PER_ENTRY: I64 = 4096
+pub const STREAM_ID_MAX_PART: I64 = 9223372036854775807
+
+/// Monotonic Redis Stream entry identifier `<ms>-<seq>`.
+pub struct StreamId {
+	pub ms: I64
+	pub seq: I64
+}
+
+def StreamId: Eq, ToString {
+	pub fun Eq(self, other: StreamId) -> Bool {
+		self.ms == other.ms && self.seq == other.seq
+	}
+
+	pub fun ToString(self) -> String {
+		self.ms.ToString() + "-" + self.seq.ToString()
+	}
+}
+
+def StreamId {
+	pub fun Zero() -> StreamId {
+		StreamId{ ms: 0; seq: 0 }
+	}
+
+	pub fun Max() -> StreamId {
+		StreamId{ ms: STREAM_ID_MAX_PART; seq: STREAM_ID_MAX_PART }
+	}
+
+	/// Returns `-1` if `self < other`, `0` if equal, `1` if `self > other`.
+	pub fun Compare(self, other: StreamId) -> I64 {
+		if self.ms < other.ms {
+			return -1
+		}
+		if self.ms > other.ms {
+			return 1
+		}
+		if self.seq < other.seq {
+			return -1
+		}
+		if self.seq > other.seq {
+			return 1
+		}
+		0
+	}
+
+	/// Parses an exact `<ms>-<seq>` or `<ms>` stream ID (strictly non-negative digits).
+	pub fun ParseExact(raw: String) -> ?StreamId {
+		if raw.Len() == 0 {
+			return .None
+		}
+		match raw.IndexOf("-") {
+			.Some(dash) => {
+				let left = raw.Slice(0, dash)
+				let right = raw.Slice(dash + 1, raw.Len())
+				if left.Len() == 0 || right.Len() == 0 {
+					return .None
+				}
+				let ms = match I64.Parse(left) {
+					.Some(v) => if v >= 0 {
+						v
+					} else {
+						return .None
+					}
+					.None => return .None
+				}
+				let seq = match I64.Parse(right) {
+					.Some(v) => if v >= 0 {
+						v
+					} else {
+						return .None
+					}
+					.None => return .None
+				}
+				.Some(StreamId{ ms: ms; seq: seq })
+			}
+			.None => {
+				let ms = match I64.Parse(raw) {
+					.Some(v) => if v >= 0 {
+						v
+					} else {
+						return .None
+					}
+					.None => return .None
+				}
+				.Some(StreamId{ ms: ms; seq: 0 })
+			}
+		}
+	}
+
+	/// Parses an `XRANGE`/`XREVRANGE` bound (`-`, `+`, optional leading `(` exclusive prefix,
+	/// `<ms>-<seq>`, or `<ms>` which expands to `<ms>-0` for lower bound / `<ms>-MAX` for upper bound).
+	pub fun ParseRangeBound(raw0: String, isUpper: Bool) -> ?struct(StreamId, Bool) {
+		if raw0.Len() == 0 {
+			return .None
+		}
+		if raw0 == "-" {
+			return .Some(.(StreamId.Zero(), false))
+		}
+		if raw0 == "+" {
+			return .Some(.(StreamId.Max(), false))
+		}
+		var excl = false
+		var raw = raw0
+		if raw.ByteAt(0) == b'(' {
+			excl = true
+			raw = raw.Slice(1, raw.Len())
+			if raw.Len() == 0 {
+				return .None
+			}
+		}
+		match raw.IndexOf("-") {
+			.Some(_) => match StreamId.ParseExact(raw) {
+				.Some(id) => .Some(.(id, excl))
+				.None => .None
+			}
+			.None => {
+				let ms = match I64.Parse(raw) {
+					.Some(v) => if v >= 0 {
+						v
+					} else {
+						return .None
+					}
+					.None => return .None
+				}
+				let seq = if isUpper && !excl {
+					STREAM_ID_MAX_PART
+				} else if !isUpper && excl {
+					STREAM_ID_MAX_PART
+				} else {
+					0
+				}
+				.Some(.(StreamId{ ms: ms; seq: seq }, excl))
+			}
+		}
+	}
+}
+
+/// Key-value field inside a `StreamEntry`.
+pub struct StreamField {
+	pub key: String
+	pub val: String
+}
+
+/// Single entry stored inside a `RedisStream`.
+pub struct StreamEntry {
+	pub id: StreamId
+	pub fields: List[StreamField]
+}
+
+def StreamEntry {
+	pub fun ToResp(self) -> RespValue {
+		let flat = List[RespValue].WithCapacity(self.fields.Len() * 2)
+		var i: I64 = 0
+		for i < self.fields.Len() {
+			flat.Push(.Bulk(self.fields[i].key))
+			flat.Push(.Bulk(self.fields[i].val))
+			i += 1
+		}
+		.Array([.Bulk(self.id.ToString()), .Array(flat)])
+	}
+}
+
+struct StreamInner {
+	entries: List[StreamEntry]
+	head: I64
+	lastMs: I64
+	lastSeq: I64
+}
+
+/// Ordered Redis Stream supporting O(1) append & head trim, range scans, and deletion.
+pub struct RedisStream {
+	inner: ^StreamInner
+}
+
+def RedisStream {
+	pub fun New() -> RedisStream {
+		RedisStream{
+			inner: box StreamInner{
+				entries: []
+				head: 0
+				lastMs: 0
+				lastSeq: 0
+			}
+		}
+	}
+
+	pub fun WithLastId(lastMs: I64, lastSeq: I64) -> RedisStream {
+		RedisStream{
+			inner: box StreamInner{
+				entries: []
+				head: 0
+				lastMs: lastMs
+				lastSeq: lastSeq
+			}
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		let st = self.inner
+		(*st).entries.Len() - (*st).head
+	}
+
+	pub fun LastId(self) -> StreamId {
+		let st = self.inner
+		StreamId{ ms: (*st).lastMs; seq: (*st).lastSeq }
+	}
+
+	fun CompactIfNeeded(st: ^StreamInner) {
+		if (*st).head >= 64 && (*st).head * 2 >= (*st).entries.Len() {
+			let rem = (*st).entries.Len() - (*st).head
+			let next = List[StreamEntry].WithCapacity(rem + 16)
+			var i = (*st).head
+			for i < (*st).entries.Len() {
+				next.Push((*st).entries[i])
+				i += 1
+			}
+			(*st).entries = next
+			(*st).head = 0
+		}
+	}
+
+	/// Appends a new entry with auto-generated (`"*"`) or explicit `<ms>-<seq>` ID.
+	/// Enforces strict monotonicity (`id > lastId`, `id > 0-0`).
+	pub fun Add(self, idSpec: String, fields: List[StreamField], nowMs: I64, maxLen: I64) -> StreamId ! RedisErr {
+		if fields.Len() == 0 || fields.Len() > MAX_STREAM_FIELDS_PER_ENTRY {
+			return .Err(RedisErr.New("ERR", "invalid stream field count"))
+		}
+		let st = self.inner
+		let newId = if idSpec == "*" {
+			let curMs = if nowMs > 0 { nowMs } else { 1 }
+			if curMs > (*st).lastMs {
+				StreamId{ ms: curMs; seq: 0 }
+			} else if (*st).lastMs == 0 && (*st).lastSeq == 0 {
+				StreamId{ ms: curMs; seq: 0 }
+			} else {
+				if (*st).lastSeq >= STREAM_ID_MAX_PART {
+					return .Err(RedisErr.New("ERR", "The stream has exhausted the last possible ID"))
+				}
+				StreamId{ ms: (*st).lastMs; seq: (*st).lastSeq + 1 }
+			}
+		} else {
+			let parsed = match StreamId.ParseExact(idSpec) {
+				.Some(id) => id
+				.None => return .Err(RedisErr.New("ERR", "Invalid stream ID specified as stream command argument"))
+			}
+			if parsed.ms == 0 && parsed.seq == 0 {
+				return .Err(RedisErr.New("ERR", "The ID specified in XADD must be greater than 0-0"))
+			}
+			let last = StreamId{ ms: (*st).lastMs; seq: (*st).lastSeq }
+			if parsed.Compare(last) <= 0 {
+				return .Err(RedisErr.New("ERR", "The ID specified in XADD is equal or smaller than the target stream top item"))
+			}
+			parsed
+		}
+
+		(*st).entries.Push(StreamEntry{ id: newId; fields: fields })
+		(*st).lastMs = newId.ms
+		(*st).lastSeq = newId.seq
+		if maxLen >= 0 {
+			_ = self.TrimMaxLen(maxLen)
+		}
+		.Ok(newId)
+	}
+
+	/// Restores an entry directly during RDB decode (preserves exact IDs).
+	pub fun RestoreEntry(self, entry: StreamEntry) {
+		let st = self.inner
+		(*st).entries.Push(entry)
+		if entry.id.Compare(StreamId{ ms: (*st).lastMs; seq: (*st).lastSeq }) > 0 {
+			(*st).lastMs = entry.id.ms
+			(*st).lastSeq = entry.id.seq
+		}
+	}
+
+	/// Trims oldest entries so the stream retains at most `maxLen` entries. Returns trimmed count.
+	pub fun TrimMaxLen(self, maxLen: I64) -> I64 {
+		let target = if maxLen < 0 { 0 } else { maxLen }
+		let st = self.inner
+		let curLen = (*st).entries.Len() - (*st).head
+		if curLen <= target {
+			return 0
+		}
+		let drop = curLen - target
+		(*st).head += drop
+		RedisStream.CompactIfNeeded(st)
+		drop
+	}
+
+	/// Deletes entries matching any ID in `ids`. Returns number of deleted entries.
+	pub fun DeleteIds(self, ids: List[StreamId]) -> I64 {
+		if ids.Len() == 0 {
+			return 0
+		}
+		let st = self.inner
+		let rem = (*st).entries.Len() - (*st).head
+		let next = List[StreamEntry].WithCapacity(rem)
+		var deleted: I64 = 0
+		var i = (*st).head
+		for i < (*st).entries.Len() {
+			let e = (*st).entries[i]
+			var hit = false
+			var j: I64 = 0
+			for j < ids.Len() {
+				if e.id == ids[j] {
+					hit = true
+					break
+				}
+				j += 1
+			}
+			if hit {
+				deleted += 1
+			} else {
+				next.Push(e)
+			}
+			i += 1
+		}
+		if deleted > 0 {
+			(*st).entries = next
+			(*st).head = 0
+		}
+		deleted
+	}
+
+	/// Forward range scan (`start..end`, honoring exclusive bounds & optional `count >= 0`).
+	pub fun Range(
+		self,
+		start: StreamId,
+		startExcl: Bool,
+		end: StreamId,
+		endExcl: Bool,
+		count: I64,
+	) -> List[StreamEntry] {
+		let st = self.inner
+		let out: List[StreamEntry] = []
+		var i = (*st).head
+		for i < (*st).entries.Len() {
+			if count >= 0 && out.Len() >= count {
+				break
+			}
+			let e = (*st).entries[i]
+			let cLo = e.id.Compare(start)
+			let okLo = if startExcl { cLo > 0 } else { cLo >= 0 }
+			if okLo {
+				let cHi = e.id.Compare(end)
+				let okHi = if endExcl { cHi < 0 } else { cHi <= 0 }
+				if !okHi {
+					break
+				}
+				out.Push(e)
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Reverse range scan (`end..start`, newest first, honoring exclusive bounds & optional `count >= 0`).
+	pub fun RevRange(
+		self,
+		end: StreamId,
+		endExcl: Bool,
+		start: StreamId,
+		startExcl: Bool,
+		count: I64,
+	) -> List[StreamEntry] {
+		let st = self.inner
+		let out: List[StreamEntry] = []
+		var i = (*st).entries.Len() - 1
+		for i >= (*st).head {
+			if count >= 0 && out.Len() >= count {
+				break
+			}
+			let e = (*st).entries[i]
+			let cHi = e.id.Compare(end)
+			let okHi = if endExcl { cHi < 0 } else { cHi <= 0 }
+			if okHi {
+				let cLo = e.id.Compare(start)
+				let okLo = if startExcl { cLo > 0 } else { cLo >= 0 }
+				if !okLo {
+					break
+				}
+				out.Push(e)
+			}
+			i -= 1
+		}
+		out
+	}
+
+	/// Reads entries strictly greater than `afterId` (up to `count`, or unlimited if `count < 0`).
+	pub fun ReadAfter(self, afterId: StreamId, count: I64) -> List[StreamEntry] {
+		self.Range(afterId, true, StreamId.Max(), false, count)
+	}
+
+	/// Exports all live entries for RDB/AOF persistence.
+	pub fun AllEntries(self) -> List[StreamEntry] {
+		let st = self.inner
+		let rem = (*st).entries.Len() - (*st).head
+		let out = List[StreamEntry].WithCapacity(rem)
+		var i = (*st).head
+		for i < (*st).entries.Len() {
+			out.Push((*st).entries[i])
+			i += 1
+		}
+		out
+	}
+}

@@ -1,0 +1,723 @@
+//! Comprehensive v0.2.0 E2E, adversarial, and concurrency (`--race`) tests for `lin-redis`:
+//! 1. Redis Streams (`XADD`/`XLEN`/`XRANGE`/`XREVRANGE`/`XDEL`/`XTRIM`/`XREAD`) + RDB & AOF roundtrip
+//! 2. Blocking `BLPOP`/`BRPOP` & `XREAD BLOCK` immediate wakeup, multi-key priority, and exact timeout
+//! 3. Native TLS 1.3 (+ mTLS) RESP3 + AUTH + fail-closed PEM/CA checks + Prometheus & OpenTelemetry spans
+//! 4. Real 2-node TCP Master-Replica `PSYNC` full RDB + incremental sync, `READONLY`, and `REPLICAOF NO ONE`
+
+@file:When(BuildTarget.IS_TEST)
+
+import otel
+import std.fs
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+fun SendTcpCmdAndRead(var sock: net.TcpStream, args: List[String]) -> RespValue ! String {
+	let wire = List[U8].WithCapacity(128)
+	EncodeCommandInto(wire, args)
+	if !WriteAllRedis(var sock, wire.AsSlice()) {
+		return .Err("tcp write failed")
+	}
+	let buf = List[U8].WithCapacity(4096)
+	for true {
+		match ParseRespValue(buf.AsSlice(), 0, 0) {
+			.Ok(.Some(pair)) => return .Ok(pair.0)
+			.Ok(.None) => {}
+			.Err(e) => return .Err("resp parse failed: " + e.ToString())
+		}
+		match sock.Read(buf, 65536) {
+			.Ok(n) => if n <= 0 {
+				return .Err("tcp eof")
+			}
+			.Err(e) => return .Err("tcp read failed: " + e.ToString())
+		}
+	}
+	.Err("unreachable")
+}
+
+fun SendTlsCmdAndRead(var stream: tls.TlsStream, args: List[String]) -> RespValue ! String {
+	let wire = List[U8].WithCapacity(128)
+	EncodeCommandInto(wire, args)
+	match stream.WriteAll(wire) {
+		.Ok(_) => {}
+		.Err(e) => return .Err("tls write failed: " + e)
+	}
+	let buf = List[U8].WithCapacity(4096)
+	for true {
+		match ParseRespValue(buf.AsSlice(), 0, 0) {
+			.Ok(.Some(pair)) => return .Ok(pair.0)
+			.Ok(.None) => {}
+			.Err(e) => return .Err("resp parse failed: " + e.ToString())
+		}
+		match stream.Read(65536) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					return .Err("tls eof")
+				}
+				buf.AppendSlice(chunk.AsSlice())
+			}
+			.Err(e) => return .Err("tls read failed: " + e)
+		}
+	}
+	.Err("unreachable")
+}
+
+@Test
+pub fun TestV02StreamsCorePersistenceAndAdversarialBounds(t: ^testing.Test) {
+	let store = RedisStore.New(StoreConfig.Default())
+	let now: I64 = 1_700_000_000_000
+
+	// 1. Auto-ID monotonic generation (same ms increments seq!)
+	let r1 = store.Execute(["XADD", "s1", "*", "k1", "v1"], now)
+	t.Assert(r1.1, "XADD is write")
+	let id1 = match r1.0 {
+		.Bulk(s) => s
+		_ => {
+			t.Fail("expected Bulk id1")
+			return
+		}
+	}
+	t.Equal(id1, "1700000000000-0", "first auto ID")
+
+	let r2 = store.Execute(["XADD", "s1", "*", "k2", "v2"], now)
+	let id2 = match r2.0 {
+		.Bulk(s) => s
+		_ => {
+			t.Fail("expected Bulk id2")
+			return
+		}
+	}
+	t.Equal(id2, "1700000000000-1", "same-ms auto ID increments seq")
+
+	// Strict monotonicity enforcement: 0-0, equal ID, and smaller ID MUST fail!
+	match store.Execute(["XADD", "s1", "0-0", "a", "b"], now).0 {
+		.Error(m) => t.Assert(m.Contains("0-0"), "0-0 rejected")
+		_ => t.Fail("0-0 must be rejected")
+	}
+	match store.Execute(["XADD", "s1", id2, "a", "b"], now).0 {
+		.Error(m) => t.Assert(m.Contains("equal or smaller"), "duplicate ID rejected")
+		_ => t.Fail("duplicate ID must be rejected")
+	}
+	match store.Execute(["XADD", "s1", "1699999999999-9", "a", "b"], now).0 {
+		.Error(m) => t.Assert(m.Contains("equal or smaller"), "smaller ID rejected")
+		_ => t.Fail("smaller ID must be rejected")
+	}
+
+	// Explicit larger ID + MAXLEN trimming
+	let r3 = store.Execute(["XADD", "s1", "1700000000005-0", "k3", "v3", "extra", "yes"], now + 5)
+	t.Assert(r3.1, "explicit XADD is write")
+	match store.Execute(["XLEN", "s1"], now + 5).0 {
+		.Int(n) => t.Equal(n, 3, "XLEN == 3")
+		_ => t.Fail("expected Int 3")
+	}
+	match store.Execute(["TYPE", "s1"], now + 5).0 {
+		.SimpleString(s) => t.Equal(s, "stream", "TYPE == stream")
+		_ => t.Fail("expected stream type")
+	}
+
+	// XRANGE & XREVRANGE with COUNT and exclusive bound
+	match store.Execute(["XRANGE", "s1", "-", "+", "COUNT", "2"], now + 5).0 {
+		.Array(arr) => t.Equal(arr.Len(), 2, "XRANGE COUNT 2")
+		_ => t.Fail("expected Array len 2")
+	}
+	match store.Execute(["XREVRANGE", "s1", "+", "(" + id1], now + 5).0 {
+		.Array(arr) => t.Equal(arr.Len(), 2, "XREVRANGE excluding id1 returns 2 entries")
+		_ => t.Fail("expected Array len 2")
+	}
+
+	// Non-blocking XREAD across streams
+	match store.Execute(["XREAD", "COUNT", "2", "STREAMS", "s1", id1], now + 5).0 {
+		.Array(streams) => t.Equal(streams.Len(), 1, "XREAD returned 1 stream")
+		_ => t.Fail("expected XREAD Array")
+	}
+	match store.Execute(["XREAD", "STREAMS", "s1", "$"], now + 5).0 {
+		.Null => {}
+		_ => t.Fail("non-blocking XREAD with $ must return Null")
+	}
+
+	// XDEL & XTRIM MAXLEN
+	match store.Execute(["XDEL", "s1", id2], now + 5).0 {
+		.Int(d) => t.Equal(d, 1, "XDEL removed 1")
+		_ => t.Fail("expected Int 1")
+	}
+	_ = store.Execute(["XADD", "s1", "MAXLEN", "2", "*", "k4", "v4"], now + 10)
+	match store.Execute(["XLEN", "s1"], now + 10).0 {
+		.Int(n) => t.Equal(n, 2, "MAXLEN 2 capped length to 2")
+		_ => t.Fail("expected Int 2")
+	}
+	match store.Execute(["XTRIM", "s1", "MAXLEN", "=", "1"], now + 10).0 {
+		.Int(tr) => t.Equal(tr, 1, "XTRIM trimmed 1")
+		_ => t.Fail("expected Int 1")
+	}
+
+	// WRONGTYPE guard
+	_ = store.Execute(["SET", "plain_str", "hello"], now)
+	match store.Execute(["XADD", "plain_str", "*", "f", "v"], now).0 {
+		.Error(m) => t.Assert(m.Contains("WRONGTYPE"), "XADD on string fails WRONGTYPE")
+		_ => t.Fail("expected WRONGTYPE error")
+	}
+
+	// 2. RDB LZ4+CRC32C roundtrip preserves Stream entries & lastId monotonicity
+	let rdb = EncodeRdbBytes(store, now + 10)
+	let store2 = RedisStore.New(StoreConfig.Default())
+	match DecodeRdbBytes(store2, rdb.AsSlice(), now + 10) {
+		.Ok(n) => t.Assert(n >= 2, "RDB restored entries")
+		.Err(e) => {
+			t.Fail("RDB decode failed: " + e.ToString())
+			return
+		}
+	}
+	match store2.Execute(["XLEN", "s1"], now + 10).0 {
+		.Int(n) => t.Equal(n, 1, "restored stream XLEN == 1")
+		_ => t.Fail("expected restored XLEN 1")
+	}
+	match store2.Execute(["XADD", "s1", "1700000000005-0", "old", "id"], now + 10).0 {
+		.Error(m) => t.Assert(m.Contains("equal or smaller"), "RDB preserved lastId monotonicity")
+		_ => t.Fail("RDB must preserve lastId")
+	}
+
+	// 3. AOF Rewrite & Replay restores Stream exact IDs & fields
+	let aofPath = "/tmp/lin_redis_v02_stream_" + NowMillis().ToString() + ".aof"
+	defer {
+		_ = fs.Remove(aofPath)
+	}
+	let aof = AofManager.New(aofPath, true)
+	match aof.Rewrite(store2, now + 10) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AOF rewrite failed: " + e.ToString())
+			return
+		}
+	}
+	let store3 = RedisStore.New(StoreConfig.Default())
+	match aof.ReplayAndTruncate(store3, now + 10) {
+		.Ok(pair) => t.Assert(pair.0 >= 2 && pair.1 == 0, "AOF replay exact")
+		.Err(e) => {
+			t.Fail("AOF replay failed: " + e.ToString())
+			return
+		}
+	}
+	match store3.Execute(["XLEN", "s1"], now + 10).0 {
+		.Int(n) => t.Equal(n, 1, "AOF restored stream XLEN == 1")
+		_ => t.Fail("expected AOF restored XLEN 1")
+	}
+}
+
+@Test
+pub fun TestV02BlockingListPopAndXReadBlockUnderRace(t: ^testing.Test) {
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	let srv = match RedisServer.Bind(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("bind failed: " + e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad addr")
+			return
+		}
+	}
+
+	// 1. BLPOP immediate wakeup on multi-key wait when second key receives RPUSH
+	let wakeTask = spawn {
+		time.SleepMillis(40)
+		if let .Ok(s0) = net.TcpStream.Connect(addr) {
+			var s = s0
+			defer s.Close()
+			s.SetReadTimeout(time.Duration.FromMillis(3000))
+			_ = SendTcpCmdAndRead(var s, ["RPUSH", "q_hi", "job_42"])
+		}
+	}
+
+	var cli1 = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer cli1.Close()
+	cli1.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	let t0 = NowMillis()
+	match SendTcpCmdAndRead(var cli1, ["BLPOP", "q_empty", "q_hi", "3"]) {
+		.Ok(.Array(pair)) => {
+			t.Equal(pair.Len(), 2, "BLPOP returned [key, val]")
+			match pair[0] {
+				.Bulk(k) => t.Equal(k, "q_hi", "woke on q_hi")
+				_ => t.Fail("expected Bulk key")
+			}
+			match pair[1] {
+				.Bulk(v) => t.Equal(v, "job_42", "popped job_42")
+				_ => t.Fail("expected Bulk val")
+			}
+		}
+		.Ok(_) => t.Fail("expected Array from BLPOP")
+		.Err(e) => t.Fail("BLPOP failed: " + e)
+	}
+	t.Assert(NowMillis() - t0 < 1500, "BLPOP woke immediately instead of waiting full timeout")
+	_ = wakeTask.Join()
+
+	// 2. Multi-key priority & BRPOP right-end pop
+	_ = SendTcpCmdAndRead(var cli1, ["RPUSH", "p1", "a", "b"])
+	_ = SendTcpCmdAndRead(var cli1, ["RPUSH", "p2", "x"])
+	match SendTcpCmdAndRead(var cli1, ["BRPOP", "p1", "p2", "1"]) {
+		.Ok(.Array(pair)) => {
+			t.Equal(pair.Len(), 2, "BRPOP returned 2 elems")
+			match pair[0] {
+				.Bulk(k) => t.Equal(k, "p1", "priority first key p1 wins")
+				_ => t.Fail("expected p1")
+			}
+			match pair[1] {
+				.Bulk(v) => t.Equal(v, "b", "BRPOP popped rightmost element 'b'")
+				_ => t.Fail("expected b")
+			}
+		}
+		_ => t.Fail("BRPOP priority check failed")
+	}
+
+	// 3. Exact timeout returns Null cleanly
+	let t1 = NowMillis()
+	match SendTcpCmdAndRead(var cli1, ["BLPOP", "never_pushed", "0.1"]) {
+		.Ok(.Null) => {}
+		.Ok(_) => t.Fail("expected Null on BLPOP timeout")
+		.Err(e) => t.Fail("BLPOP timeout failed: " + e)
+	}
+	t.Assert(NowMillis() - t1 >= 80 && NowMillis() - t1 < 1000, "BLPOP honored 100ms timeout")
+
+	// 4. XREAD BLOCK with '$' wakes immediately when XADD commits
+	let xaddTask = spawn {
+		time.SleepMillis(40)
+		if let .Ok(s0) = net.TcpStream.Connect(addr) {
+			var s = s0
+			defer s.Close()
+			s.SetReadTimeout(time.Duration.FromMillis(3000))
+			_ = SendTcpCmdAndRead(var s, ["XADD", "live_events", "*", "ev", "ready"])
+		}
+	}
+	match SendTcpCmdAndRead(var cli1, ["XREAD", "BLOCK", "2000", "STREAMS", "live_events", "$"]) {
+		.Ok(.Array(streams)) => t.Equal(streams.Len(), 1, "XREAD BLOCK received 1 stream")
+		.Ok(_) => t.Fail("expected Array from XREAD BLOCK")
+		.Err(e) => t.Fail("XREAD BLOCK failed: " + e)
+	}
+	_ = xaddTask.Join()
+
+	// 5. XREAD BLOCK timeout returns Null & waiter count drains cleanly to 0
+	match SendTcpCmdAndRead(var cli1, ["XREAD", "BLOCK", "80", "STREAMS", "live_events", "$"]) {
+		.Ok(.Null) => {}
+		_ => t.Fail("expected Null on XREAD BLOCK timeout")
+	}
+	time.SleepMillis(20)
+	t.Equal(srv.waiters.BlockedCount(), 0, "zero leaked blocked waiters")
+}
+
+@Test
+pub fun TestV02Tls13MtlsResp3AuthAndObservability(t: ^testing.Test) {
+	// 1. Fail-closed TLS config checks
+	t.Assert(
+		RedisTlsConfig{ listenAddr: "127.0.0.1:0"; certPem: "bad"; keyPem: "bad" }
+			.BuildValidatedServerConfig()
+			.IsErr(),
+		"invalid PEM rejected",
+	)
+	t.Assert(
+		RedisTlsConfig{ listenAddr: "127.0.0.1:0"; certPem: "only-cert"; keyPem: "" }
+			.BuildValidatedServerConfig()
+			.IsErr(),
+		"half TLS config rejected",
+	)
+
+	// 2. Generate Ed25519 server cert + CA + CA-signed client cert for real TLS 1.3 mTLS loopback
+	let srvRaw = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("gen server cert: " + e)
+			return
+		}
+	}
+	let srvCertPem = tls.EncodePemBlock("CERTIFICATE", srvRaw.certChainDer[0])
+	let srvKeyPem = match tls.EncodeEd25519Pkcs8Pem(srvRaw.ed25519Seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("encode server key: " + e)
+			return
+		}
+	}
+	let caKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("gen CA key: " + e)
+			return
+		}
+	}
+	let caDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinRedis Client CA",
+		caKp.publicKey,
+		"LinRedis Client CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("build CA cert: " + e)
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", caDer)
+
+	let cliKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("gen client key: " + e)
+			return
+		}
+	}
+	let cliDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinRedis Client CA",
+		cliKp.publicKey,
+		"redis-client-1",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["redis-client-1"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("build client cert: " + e)
+			return
+		}
+	}
+	let cliCertPem = tls.EncodePemBlock("CERTIFICATE", cliDer)
+	let cliKeyPem = match tls.EncodeEd25519Pkcs8Pem(cliKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("encode client key: " + e)
+			return
+		}
+	}
+
+	// requireClientAuth without CA must fail-closed!
+	t.Assert(
+		RedisTlsConfig{
+			listenAddr: "127.0.0.1:0"
+			certPem: srvCertPem
+			keyPem: srvKeyPem
+			requireClientAuth: true
+			clientRootCaPem: ""
+		}.BuildValidatedServerConfig().IsErr(),
+		"mTLS without clientRootCaPem must fail-closed",
+	)
+
+	// 3. Bind RedisServer with TLS 1.3 + mTLS + constant-time AUTH + OpenTelemetry MemorySpanExporter
+	let spanExp = otel.MemorySpanExporter.New()
+	let tp = otel.TracerProvider
+		.New(otel.Resource.New("lin-redis-test"))
+		.WithMemoryExporter(spanExp)
+
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.requirePass = "v02-mtls-pass!"
+	cfg.tls = RedisTlsConfig{
+		listenAddr: "127.0.0.1:0"
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: true
+		clientRootCaPem: caPem
+	}
+	let srv = match RedisServer.Bind(cfg) {
+		.Ok(s) => s.WithTracerProvider(tp)
+		.Err(e) => {
+			t.Fail("bind TLS server failed: " + e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let tlsPort = srv.TlsPort() as I64
+
+	// 4. Client WITHOUT client cert MUST fail mTLS handshake!
+	var noCertCfg = tls.TlsClientConfig.Default()
+	noCertCfg.serverName = "localhost"
+	t.Assert(noCertCfg.AddRootCaPem(srvCertPem).IsOk(), "add server root CA")
+	match tls.TlsClient.Connect("127.0.0.1", tlsPort, noCertCfg) {
+		.Ok(badStream) => {
+			// Server aborts after missing client cert; any read/write MUST fail!
+			var bs = badStream
+			defer bs.Close()
+			t.Assert(SendTlsCmdAndRead(var bs, ["PING"]).IsErr(), "client without mTLS cert must be rejected")
+		}
+		.Err(_) => {}
+	}
+
+	// 5. Valid mTLS client -> NOAUTH -> HELLO 3 AUTH -> SET/GET/XADD/METRICS
+	var goodCfg = tls.TlsClientConfig.Default()
+	goodCfg.serverName = "localhost"
+	t.Assert(goodCfg.AddRootCaPem(srvCertPem).IsOk(), "add server CA")
+	goodCfg.clientCertPem = cliCertPem
+	goodCfg.clientKeyPem = cliKeyPem
+
+	var tlsStream = match tls.TlsClient.Connect("127.0.0.1", tlsPort, goodCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("mTLS handshake failed: " + e)
+			return
+		}
+	}
+	defer tlsStream.Close()
+	tlsStream.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	// Unauthenticated PING -> NOAUTH
+	match SendTlsCmdAndRead(var tlsStream, ["PING"]) {
+		.Ok(.Error(m)) => t.Assert(m.Contains("NOAUTH"), "TLS enforces constant-time AUTH")
+		_ => t.Fail("expected NOAUTH error")
+	}
+
+	// HELLO 3 AUTH default v02-mtls-pass!
+	match SendTlsCmdAndRead(var tlsStream, ["HELLO", "3", "AUTH", "default", "v02-mtls-pass!"]) {
+		.Ok(.Map(pairs)) => t.Assert(pairs.Len() >= 5, "RESP3 HELLO Map returned")
+		.Ok(_) => t.Fail("expected RESP3 Map from HELLO 3")
+		.Err(e) => t.Fail("HELLO 3 failed: " + e)
+	}
+
+	match SendTlsCmdAndRead(var tlsStream, ["SET", "tls_k", "encrypted_v"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK", "SET over TLS 1.3")
+		_ => t.Fail("SET over TLS 1.3 failed")
+	}
+	match SendTlsCmdAndRead(var tlsStream, ["GET", "tls_k"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "encrypted_v", "GET over TLS 1.3")
+		_ => t.Fail("GET over TLS 1.3 failed")
+	}
+	match SendTlsCmdAndRead(var tlsStream, ["XADD", "tls_stream", "*", "src", "mtls"]) {
+		.Ok(.Bulk(id)) => t.Assert(id.Contains("-"), "XADD over TLS 1.3")
+		_ => t.Fail("XADD over TLS 1.3 failed")
+	}
+
+	// Verify Prometheus metrics include v0.2 gauges & counters + OTel spans recorded!
+	match SendTlsCmdAndRead(var tlsStream, ["METRICS"]) {
+		.Ok(.Bulk(mTxt)) => {
+			t.Assert(mTxt.Contains("lin_redis_tls_handshakes_total"), "TLS handshake counter present")
+			t.Assert(mTxt.Contains("lin_redis_stream_entries_current"), "stream entries gauge present")
+			t.Assert(mTxt.Contains("lin_redis_replication_offset"), "replication offset gauge present")
+			t.Assert(mTxt.Contains("lin_redis_blocked_clients"), "blocked clients gauge present")
+		}
+		_ => t.Fail("METRICS over TLS failed")
+	}
+	t.Assert(spanExp.Spans().Len() >= 2, "OpenTelemetry spans recorded for TLS handshake and commands")
+}
+
+@Test
+pub fun TestV02MasterReplicaPsyncReadOnlyAndFailover(t: ^testing.Test) {
+	// 1. Start AUTH-protected Master & Replica on loopback ephemeral ports
+	var mCfg = ServerConfig.Default()
+	mCfg.listenAddr = "127.0.0.1:0"
+	mCfg.requirePass = "repl-secret-42"
+	let master = match RedisServer.Bind(mCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("master bind failed: " + e.ToString())
+			return
+		}
+	}
+	master.StartBackground()
+	defer master.Shutdown()
+
+	var rCfg = ServerConfig.Default()
+	rCfg.listenAddr = "127.0.0.1:0"
+	rCfg.masterAuth = "repl-secret-42"
+	let replica = match RedisServer.Bind(rCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("replica bind failed: " + e.ToString())
+			return
+		}
+	}
+	replica.StartBackground()
+	defer replica.Shutdown()
+
+	let mAddr = match net.SocketAddr.Parse("127.0.0.1:" + (master.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad master addr")
+			return
+		}
+	}
+	let rAddr = match net.SocketAddr.Parse("127.0.0.1:" + (replica.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad replica addr")
+			return
+		}
+	}
+
+	var mCli = match net.TcpStream.Connect(mAddr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect master: " + e.ToString())
+			return
+		}
+	}
+	defer mCli.Close()
+	mCli.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	var rCli = match net.TcpStream.Connect(rAddr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect replica: " + e.ToString())
+			return
+		}
+	}
+	defer rCli.Close()
+	rCli.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	// Pre-populate Master BEFORE replication starts (tests full RDB snapshot sync!)
+	match SendTcpCmdAndRead(var mCli, ["AUTH", "repl-secret-42"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK", "master AUTH")
+		_ => t.Fail("master AUTH failed")
+	}
+	_ = SendTcpCmdAndRead(var mCli, ["SET", "pre_str", "hello_rdb"])
+	_ = SendTcpCmdAndRead(var mCli, ["HSET", "pre_hash", "f1", "v1"])
+	_ = SendTcpCmdAndRead(var mCli, ["ZADD", "pre_zset", "99.5", "alice"])
+	_ = SendTcpCmdAndRead(var mCli, ["XADD", "events", "*", "phase", "snapshot"])
+
+	// 2. Attach Replica via `REPLICAOF 127.0.0.1 <masterPort>`
+	match SendTcpCmdAndRead(var rCli, ["REPLICAOF", "127.0.0.1", (master.Port() as I64).ToString()]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK", "REPLICAOF OK")
+		_ => t.Fail("REPLICAOF failed")
+	}
+
+	// Wait for full RDB sync to reach `master_link_status:up`
+	var synced = false
+	var tries: I64 = 0
+	for tries < 100 {
+		if let .Ok(.Bulk(info)) = SendTcpCmdAndRead(var rCli, ["INFO", "replication"]) {
+			if info.Contains("role:slave") && info.Contains("master_link_status:up") {
+				synced = true
+				break
+			}
+		}
+		time.SleepMillis(20)
+		tries += 1
+	}
+	t.Assert(synced, "replica completed FULLRESYNC RDB snapshot and link is up")
+
+	// Verify all pre-sync data types replicated cleanly via RDB!
+	match SendTcpCmdAndRead(var rCli, ["GET", "pre_str"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "hello_rdb", "replica has pre_str from RDB")
+		_ => t.Fail("missing pre_str on replica")
+	}
+	match SendTcpCmdAndRead(var rCli, ["HGET", "pre_hash", "f1"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "v1", "replica has pre_hash from RDB")
+		_ => t.Fail("missing pre_hash on replica")
+	}
+	match SendTcpCmdAndRead(var rCli, ["XLEN", "events"]) {
+		.Ok(.Int(n)) => t.Equal(n, 1, "replica has pre-sync stream from RDB")
+		_ => t.Fail("missing pre-sync stream on replica")
+	}
+
+	// 3. Incremental live RESP command propagation (`SET` + `XADD` + `LPUSH`)
+	_ = SendTcpCmdAndRead(var mCli, ["SET", "live_k", "live_v"])
+	_ = SendTcpCmdAndRead(var mCli, ["XADD", "events", "*", "phase", "incremental"])
+	_ = SendTcpCmdAndRead(var mCli, ["LPUSH", "repl_list", "item1"])
+
+	var incOk = false
+	var wt: I64 = 0
+	for wt < 100 {
+		if let .Ok(.Bulk(v)) = SendTcpCmdAndRead(var rCli, ["GET", "live_k"]) {
+			if v == "live_v" {
+				incOk = true
+				break
+			}
+		}
+		time.SleepMillis(20)
+		wt += 1
+	}
+	t.Assert(incOk, "incremental SET propagated to replica")
+	match SendTcpCmdAndRead(var rCli, ["XLEN", "events"]) {
+		.Ok(.Int(n)) => t.Equal(n, 2, "incremental XADD propagated to replica")
+		_ => t.Fail("incremental XADD missing on replica")
+	}
+	match SendTcpCmdAndRead(var rCli, ["LLEN", "repl_list"]) {
+		.Ok(.Int(n)) => t.Equal(n, 1, "incremental LPUSH propagated to replica")
+		_ => t.Fail("incremental LPUSH missing on replica")
+	}
+
+	// Verify Master ROLE & INFO replication report 1 connected replica + positive offset
+	match SendTcpCmdAndRead(var mCli, ["INFO", "replication"]) {
+		.Ok(.Bulk(mInfo)) => {
+			t.Assert(mInfo.Contains("role:master"), "master role")
+			t.Assert(mInfo.Contains("connected_slaves:1"), "master sees 1 connected replica")
+		}
+		_ => t.Fail("master INFO replication failed")
+	}
+	match SendTcpCmdAndRead(var rCli, ["ROLE"]) {
+		.Ok(.Array(arr)) => {
+			t.Equal(arr.Len(), 5, "slave ROLE has 5 elements")
+			match arr[0] {
+				.Bulk(r) => t.Equal(r, "slave", "ROLE == slave")
+				_ => t.Fail("expected slave")
+			}
+		}
+		_ => t.Fail("replica ROLE failed")
+	}
+
+	// 4. Replica READONLY enforcement on direct writes AND MULTI/EXEC
+	match SendTcpCmdAndRead(var rCli, ["SET", "rogue_key", "nope"]) {
+		.Ok(.Error(m)) => t.Assert(m.Contains("READONLY"), "replica blocks SET with READONLY")
+		_ => t.Fail("replica must reject SET with READONLY")
+	}
+	match SendTcpCmdAndRead(var rCli, ["XADD", "events", "*", "rogue", "1"]) {
+		.Ok(.Error(m)) => t.Assert(m.Contains("READONLY"), "replica blocks XADD with READONLY")
+		_ => t.Fail("replica must reject XADD with READONLY")
+	}
+	_ = SendTcpCmdAndRead(var rCli, ["MULTI"])
+	_ = SendTcpCmdAndRead(var rCli, ["SET", "rogue_tx", "1"])
+	match SendTcpCmdAndRead(var rCli, ["EXEC"]) {
+		.Ok(.Error(m)) => t.Assert(m.Contains("READONLY"), "replica blocks mutating EXEC with READONLY")
+		_ => t.Fail("replica must reject mutating EXEC with READONLY")
+	}
+
+	// 5. Failover promotion: `REPLICAOF NO ONE` -> becomes writable master!
+	match SendTcpCmdAndRead(var rCli, ["REPLICAOF", "NO", "ONE"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK", "REPLICAOF NO ONE OK")
+		_ => t.Fail("REPLICAOF NO ONE failed")
+	}
+	match SendTcpCmdAndRead(var rCli, ["ROLE"]) {
+		.Ok(.Array(arr)) => match arr[0] {
+			.Bulk(r) => t.Equal(r, "master", "promoted ROLE == master")
+			_ => t.Fail("expected promoted master")
+		}
+		_ => t.Fail("promoted ROLE failed")
+	}
+	match SendTcpCmdAndRead(var rCli, ["SET", "promoted_key", "writable_now"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK", "promoted master accepts writes")
+		_ => t.Fail("promoted master must accept writes")
+	}
+	match SendTcpCmdAndRead(var rCli, ["GET", "promoted_key"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "writable_now", "promoted write readable")
+		_ => t.Fail("promoted write missing")
+	}
+}

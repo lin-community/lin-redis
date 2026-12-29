@@ -1,0 +1,237 @@
+//! Race-clean blocking key waiter registry for `BLPOP` / `BRPOP` and `XREAD BLOCK`.
+//!
+//! Uses native `Channel[Bool].RecvTimeoutMs` (no auxiliary timer goroutines, no channel-close
+//! races, zero busy-spin, and guaranteed waiter unregistration on wakeup/timeout/shutdown).
+
+@file:When(BuildTarget.HAS_THREADS)
+
+import core.atomic
+
+struct KeyWaiter {
+	id: I64
+	notify: Channel[Bool]
+}
+
+struct WaiterHubInner {
+	listWaiters: Map[String, List[KeyWaiter]]
+	streamWaiters: Map[String, List[KeyWaiter]]
+	nextId: I64
+	blockedClients: I64
+}
+
+/// Thread-safe FIFO waiter registry waking blocked `BLPOP`/`BRPOP`/`XREAD BLOCK` clients
+/// immediately upon `LPUSH`/`RPUSH`/`XADD` commits.
+pub struct WaiterHub {
+	inner: ^WaiterHubInner
+	lock: StoreLock
+}
+
+def WaiterHub {
+	pub fun New() -> WaiterHub {
+		WaiterHub{
+			inner: box WaiterHubInner{
+				listWaiters: [:]
+				streamWaiters: [:]
+				nextId: 1
+				blockedClients: 0
+			}
+			lock: StoreLock.New()
+		}
+	}
+
+	pub fun BlockedCount(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.inner).blockedClients
+	}
+
+	/// Registers a single client waiting on one or more list keys (`BLPOP`/`BRPOP`).
+	/// Returns `(waiterId, notifyChannel)` — caller MUST call `UnregisterList(id, keys)` on exit!
+	pub fun RegisterList(self, keys: List[String]) -> struct(I64, Channel[Bool]) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let id = (*st).nextId
+		(*st).nextId += 1
+		let ch: Channel[Bool] = Channel[Bool].New(1)
+		let w = KeyWaiter{ id: id; notify: ch }
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			let cur = match (*st).listWaiters.Get(k) {
+				.Some(list) => list
+				.None => List[KeyWaiter].New()
+			}
+			cur.Push(w)
+			(*st).listWaiters.Set(k, cur)
+			i += 1
+		}
+		(*st).blockedClients += 1
+		.(id, ch)
+	}
+
+	/// Unregisters a list waiter across all its watched keys.
+	pub fun UnregisterList(self, id: I64, keys: List[String]) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			if let .Some(list) = (*st).listWaiters.Get(k) {
+				let kept: List[KeyWaiter] = []
+				var j: I64 = 0
+				for j < list.Len() {
+					if list[j].id != id {
+						kept.Push(list[j])
+					}
+					j += 1
+				}
+				if kept.Len() == 0 {
+					_ = (*st).listWaiters.Delete(k)
+				} else {
+					(*st).listWaiters.Set(k, kept)
+				}
+			}
+			i += 1
+		}
+		if (*st).blockedClients > 0 {
+			(*st).blockedClients -= 1
+		}
+	}
+
+	/// Wakes waiters listening on list `key` (FIFO priority) via non-blocking `TrySend`.
+	pub fun NotifyListKey(self, key: String) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if let .Some(list) = (*st).listWaiters.Get(key) {
+			var i: I64 = 0
+			for i < list.Len() {
+				_ = list[i].notify.TrySend(true)
+				i += 1
+			}
+		}
+	}
+
+	/// Registers a client waiting on one or more stream keys (`XREAD BLOCK`).
+	pub fun RegisterStream(self, keys: List[String]) -> struct(I64, Channel[Bool]) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let id = (*st).nextId
+		(*st).nextId += 1
+		let ch: Channel[Bool] = Channel[Bool].New(1)
+		let w = KeyWaiter{ id: id; notify: ch }
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			let cur = match (*st).streamWaiters.Get(k) {
+				.Some(list) => list
+				.None => List[KeyWaiter].New()
+			}
+			cur.Push(w)
+			(*st).streamWaiters.Set(k, cur)
+			i += 1
+		}
+		(*st).blockedClients += 1
+		.(id, ch)
+	}
+
+	/// Unregisters a stream waiter across all its watched keys.
+	pub fun UnregisterStream(self, id: I64, keys: List[String]) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			if let .Some(list) = (*st).streamWaiters.Get(k) {
+				let kept: List[KeyWaiter] = []
+				var j: I64 = 0
+				for j < list.Len() {
+					if list[j].id != id {
+						kept.Push(list[j])
+					}
+					j += 1
+				}
+				if kept.Len() == 0 {
+					_ = (*st).streamWaiters.Delete(k)
+				} else {
+					(*st).streamWaiters.Set(k, kept)
+				}
+			}
+			i += 1
+		}
+		if (*st).blockedClients > 0 {
+			(*st).blockedClients -= 1
+		}
+	}
+
+	/// Wakes all waiters listening on stream `key` via non-blocking `TrySend`.
+	pub fun NotifyStreamKey(self, key: String) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if let .Some(list) = (*st).streamWaiters.Get(key) {
+			var i: I64 = 0
+			for i < list.Len() {
+				_ = list[i].notify.TrySend(true)
+				i += 1
+			}
+		}
+	}
+
+	/// Wakes every registered waiter (called on server `Shutdown()` so blocked clients exit cleanly).
+	pub fun WakeAll(self) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let lks = (*st).listWaiters.Keys()
+		var i: I64 = 0
+		for i < lks.Len() {
+			if let .Some(list) = (*st).listWaiters.Get(lks[i]) {
+				var j: I64 = 0
+				for j < list.Len() {
+					_ = list[j].notify.TrySend(true)
+					j += 1
+				}
+			}
+			i += 1
+		}
+		let sks = (*st).streamWaiters.Keys()
+		var si: I64 = 0
+		for si < sks.Len() {
+			if let .Some(list) = (*st).streamWaiters.Get(sks[si]) {
+				var j: I64 = 0
+				for j < list.Len() {
+					_ = list[j].notify.TrySend(true)
+					j += 1
+				}
+			}
+			si += 1
+		}
+	}
+}
+
+/// Waits on `ch` until signaled, deadline reached (`timeoutMs == 0` waits indefinitely until
+/// signaled or `stopped` flips true), without spawning any extra goroutines.
+pub fun WaitOnNotifyChannel(ch: Channel[Bool], timeoutMs: I64, startMs: I64, stopped: ^atomic.Bool) -> Bool {
+	if (*stopped).Load() {
+		return false
+	}
+	let stepMs = if timeoutMs <= 0 {
+		100
+	} else {
+		let rem = startMs + timeoutMs - NowMillis()
+		if rem <= 0 {
+			return false
+		}
+		if rem > 100 { 100 } else { rem }
+	}
+	match ch.RecvTimeoutMs(stepMs) {
+		.Ok(_) => true
+		.Empty => false
+		.Closed => false
+	}
+}

@@ -1,0 +1,512 @@
+//! Master-Replica `PSYNC` replication state machine, bounded backlog buffer, live replica
+//! propagation queues, `REPLCONF ACK` heartbeat tracking, `ROLE` / `INFO replication`, and
+//! `REPLICAOF NO ONE` promotion.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.rand
+import std.strings
+
+pub const MAX_REPL_BACKLOG_BYTES: I64 = 1024 * 1024
+pub const REPLICA_QUEUE_CAP: I64 = 1024
+
+/// Generates a 40-character lowercase hex replication ID from OS CSPRNG.
+pub fun GenerateReplId() -> String {
+	let raw = match rand.Bytes(20) {
+		.Ok(b) => b
+		.Err(_) => {
+			// Deterministic fallback using monotonic nanos if OS RNG unavailable
+			let out = List[U8].WithCapacity(20)
+			var x = NowMillis() ^ 0x5A3C96F112345678
+			var i: I64 = 0
+			for i < 20 {
+				x = x * 6364136223846793005 + 1442695040888963407
+				out.Push(((x >> 24) & 0xFF) as U8)
+				i += 1
+			}
+			out
+		}
+	}
+	let hex = "0123456789abcdef".Bytes()
+	let sb = StringBuilder.WithCapacity(40)
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw[i] as I64
+		sb.AppendByte(hex[(b >> 4) & 0x0F])
+		sb.AppendByte(hex[b & 0x0F])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Live connected replica stream tracked on the master node.
+pub struct ReplicaLink {
+	pub id: I64
+	pub peerIp: String
+	pub listenPort: I64
+	pub inbox: Channel[List[U8]]
+	pub ackOffset: ^atomic.I64
+	pub lastAckMs: ^atomic.I64
+	pub closed: ^atomic.Bool
+}
+
+def ReplicaLink {
+	pub fun New(id: I64, peerIp: String, listenPort: I64, startOffset: I64) -> ReplicaLink {
+		ReplicaLink{
+			id: id
+			peerIp: peerIp
+			listenPort: listenPort
+			inbox: Channel[List[U8]].New(REPLICA_QUEUE_CAP)
+			ackOffset: box atomic.I64.New(startOffset)
+			lastAckMs: box atomic.I64.New(NowMillis())
+			closed: box atomic.Bool.New(false)
+		}
+	}
+}
+
+struct ReplInner {
+	role: String
+	masterReplId: String
+	masterReplOffset: I64
+	backlogBuf: List[U8]
+	backlogHead: I64
+	backlogLen: I64
+	backlogStartOffset: I64
+	replicas: Map[I64, ^ReplicaLink]
+	nextReplicaId: I64
+	// Replica-side metadata (when role == "slave")
+	masterHost: String
+	masterPort: I64
+	masterLinkStatus: String
+	slaveReplOffset: I64
+	slaveReadOnly: Bool
+	syncStop: ^atomic.Bool
+}
+
+/// Thread-safe replication state coordinator shared across all connections on a `RedisServer`.
+pub struct ReplicationManager {
+	inner: ^ReplInner
+	lock: StoreLock
+	isMasterFlag: ^atomic.Bool
+	readOnlyReplicaFlag: ^atomic.Bool
+	hasReplicasFlag: ^atomic.Bool
+	backlogActiveFlag: ^atomic.Bool
+	fastOffset: ^atomic.I64
+}
+
+def ReplicationManager {
+	pub fun New() -> ReplicationManager {
+		ReplicationManager{
+			inner: box ReplInner{
+				role: "master"
+				masterReplId: GenerateReplId()
+				masterReplOffset: 0
+				backlogBuf: []
+				backlogHead: 0
+				backlogLen: 0
+				backlogStartOffset: 0
+				replicas: [:]
+				nextReplicaId: 1
+				masterHost: ""
+				masterPort: 0
+				masterLinkStatus: "down"
+				slaveReplOffset: 0
+				slaveReadOnly: true
+				syncStop: box atomic.Bool.New(true)
+			}
+			lock: StoreLock.New()
+			isMasterFlag: box atomic.Bool.New(true)
+			readOnlyReplicaFlag: box atomic.Bool.New(false)
+			hasReplicasFlag: box atomic.Bool.New(false)
+			backlogActiveFlag: box atomic.Bool.New(false)
+			fastOffset: box atomic.I64.New(0)
+		}
+	}
+
+	pub fun Role(self) -> String {
+		if (*self.isMasterFlag).Load() {
+			"master"
+		} else {
+			"slave"
+		}
+	}
+
+	pub fun IsMasterFast(self) -> Bool {
+		(*self.isMasterFlag).Load()
+	}
+
+	pub fun IsBacklogActive(self) -> Bool {
+		(*self.backlogActiveFlag).Load()
+	}
+
+	pub fun AddMasterOffsetFast(self, deltaBytes: I64) {
+		if deltaBytes > 0 {
+			_ = (*self.fastOffset).FetchAdd(deltaBytes)
+		}
+	}
+
+	pub fun IsReadOnlyReplica(self) -> Bool {
+		(*self.readOnlyReplicaFlag).Load()
+	}
+
+	pub fun MasterReplId(self) -> String {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.inner).masterReplId
+	}
+
+	pub fun MasterOffset(self) -> I64 {
+		if (*self.isMasterFlag).Load() {
+			return (*self.fastOffset).Load()
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.inner).slaveReplOffset
+	}
+
+	pub fun ConnectedReplicaCount(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.inner).replicas.Len()
+	}
+
+	/// Computes max byte lag between master offset and slowest connected replica.
+	pub fun MaxLagBytes(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if (*st).role == "slave" {
+			return 0
+		}
+		var maxLag: I64 = 0
+		let ids = (*st).replicas.Keys()
+		var i: I64 = 0
+		for i < ids.Len() {
+			if let .Some(rp) = (*st).replicas.Get(ids[i]) {
+				let ack = (*(*rp).ackOffset).Load()
+				let lag = (*st).masterReplOffset - ack
+				if lag > maxLag {
+					maxLag = lag
+				}
+			}
+			i += 1
+		}
+		maxLag
+	}
+
+	/// Appends a committed write command to the bounded replication backlog and fans out
+	/// the exact RESP frame to all connected live replicas (non-blocking bounded queue).
+	pub fun PropagateCommand(self, args: List[String]) {
+		if args.Len() == 0 || !(*self.isMasterFlag).Load() {
+			return
+		}
+		let wire = List[U8].WithCapacity(64)
+		EncodeCommandInto(wire, args)
+		self.PropagateRawSlice(wire.AsSlice())
+	}
+
+	pub fun PropagateBatch(self, cmds: List[List[String]]) {
+		if cmds.Len() == 0 || !(*self.isMasterFlag).Load() {
+			return
+		}
+		let wire = List[U8].WithCapacity(cmds.Len() * 64)
+		var i: I64 = 0
+		for i < cmds.Len() {
+			EncodeCommandInto(wire, cmds[i])
+			i += 1
+		}
+		self.PropagateRawSlice(wire.AsSlice())
+	}
+
+	/// O(1) zero-copy ring write of pre-encoded RESP write bytes into the bounded 1 MiB backlog
+	/// plus non-blocking fanout to live connected replicas.
+	pub fun PropagateRawSlice(self, wire: Slice[U8]) {
+		let wLen = wire.Len()
+		if wLen == 0 || !(*self.isMasterFlag).Load() {
+			return
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if (*st).role != "master" {
+			return
+		}
+		(*st).masterReplOffset = (*self.fastOffset).FetchAdd(wLen) + wLen
+		// Only maintain ring bytes once replication has been activated (or replicas attached)
+		if (*self.backlogActiveFlag).Load() || (*st).backlogBuf.Len() > 0 {
+			if (*st).backlogBuf.Len() == 0 {
+				let ring = List[U8].WithCapacity(MAX_REPL_BACKLOG_BYTES)
+				var z: I64 = 0
+				for z < MAX_REPL_BACKLOG_BYTES {
+					ring.Push(0u8)
+					z += 1
+				}
+				(*st).backlogBuf = ring
+				(*st).backlogHead = 0
+				(*st).backlogLen = 0
+				(*st).backlogStartOffset = (*st).masterReplOffset - wLen
+			}
+			let cap = MAX_REPL_BACKLOG_BYTES
+			if wLen >= cap {
+				let tailStart = wLen - cap
+				var k: I64 = 0
+				for k < cap {
+					(*st).backlogBuf[k] = wire[tailStart + k]
+					k += 1
+				}
+				(*st).backlogHead = 0
+				(*st).backlogLen = cap
+				(*st).backlogStartOffset = (*st).masterReplOffset - cap
+			} else {
+				let writePos = ((*st).backlogHead + (*st).backlogLen) % cap
+				var wi: I64 = 0
+				for wi < wLen {
+					(*st).backlogBuf[(writePos + wi) % cap] = wire[wi]
+					wi += 1
+				}
+				let total = (*st).backlogLen + wLen
+				if total > cap {
+					let drop = total - cap
+					(*st).backlogHead = ((*st).backlogHead + drop) % cap
+					(*st).backlogLen = cap
+					(*st).backlogStartOffset += drop
+				} else {
+					(*st).backlogLen = total
+				}
+			}
+		} else {
+			(*st).backlogStartOffset = (*st).masterReplOffset
+		}
+		if !(*self.hasReplicasFlag).Load() {
+			return
+		}
+		let ids = (*st).replicas.Keys()
+		var i: I64 = 0
+		for i < ids.Len() {
+			if let .Some(rp) = (*st).replicas.Get(ids[i]) {
+				if !(*(*rp).closed).Load() {
+					let cp = List[U8].WithCapacity(wLen)
+					cp.AppendSlice(wire)
+					if (*rp).inbox.TrySend(cp) != .Ok {
+						// Slow replica overflowed bounded queue -> mark closed to force resync
+						(*(*rp).closed).Store(true)
+						(*rp).inbox.Close()
+					}
+				}
+			}
+			i += 1
+		}
+	}
+
+	/// Atomically checks whether partial resync is possible for `(reqReplId, reqOffset)`.
+	/// Returns `(canContinue, masterReplId, currentOffset, partialDeltaBytes, replicaLink)`.
+	pub fun RegisterPsync(
+		self,
+		reqReplId: String,
+		reqOffset: I64,
+		peerIp: String,
+		listenPort: I64,
+	) -> struct(Bool, String, I64, List[U8], ^ReplicaLink) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let curOff = (*self.fastOffset).Load()
+		(*st).masterReplOffset = curOff
+		let id = (*st).nextReplicaId
+		(*st).nextReplicaId += 1
+		let link = box ReplicaLink.New(id, peerIp, listenPort, curOff)
+		(*st).replicas.Set(id, link)
+		(*self.hasReplicasFlag).Store(true)
+		(*self.backlogActiveFlag).Store(true)
+
+		var canContinue = false
+		let delta = List[U8].New()
+		if reqReplId == (*st).masterReplId && (*st).backlogBuf.Len() > 0 &&
+				reqOffset >= (*st).backlogStartOffset && reqOffset <= curOff {
+			canContinue = true
+			let rel = reqOffset - (*st).backlogStartOffset
+			let want = (*st).backlogLen - rel
+			if want > 0 {
+				delta.Reserve(want)
+				let cap = MAX_REPL_BACKLOG_BYTES
+				var k: I64 = 0
+				for k < want {
+					delta.Push((*st).backlogBuf[((*st).backlogHead + rel + k) % cap])
+					k += 1
+				}
+			}
+		}
+		.(canContinue, (*st).masterReplId, curOff, delta, link)
+	}
+
+	pub fun UnregisterReplica(self, id: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if let .Some(rp) = (*self.inner).replicas.Get(id) {
+			(*(*rp).closed).Store(true)
+			(*rp).inbox.Close()
+		}
+		_ = (*self.inner).replicas.Delete(id)
+		(*self.hasReplicasFlag).Store((*self.inner).replicas.Len() > 0)
+	}
+
+	pub fun UpdateReplicaAck(self, link: ^ReplicaLink, offset: I64) {
+		(*(*link).ackOffset).Store(offset)
+		(*(*link).lastAckMs).Store(NowMillis())
+	}
+
+	/// Configures this server to replicate from `host:port`, cancelling any prior sync loop.
+	/// Returns the fresh `stopFlag` for the newly spawned replication loop.
+	pub fun BecomeReplica(self, host: String, port: I64) -> ^atomic.Bool {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		(*(*st).syncStop).Store(true)
+		let nextStop = box atomic.Bool.New(false)
+		(*st).syncStop = nextStop
+		(*st).role = "slave"
+		(*st).masterHost = host
+		(*st).masterPort = port
+		(*st).masterLinkStatus = "down"
+		(*st).slaveReadOnly = true
+		(*self.isMasterFlag).Store(false)
+		(*self.readOnlyReplicaFlag).Store(true)
+		nextStop
+	}
+
+	/// Promotes this node to writable `master` (`REPLICAOF NO ONE`), halting any active sync loop
+	/// and generating a fresh replication ID while preserving current offset.
+	pub fun PromoteToMaster(self) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		(*(*st).syncStop).Store(true)
+		(*st).role = "master"
+		(*st).masterHost = ""
+		(*st).masterPort = 0
+		(*st).masterLinkStatus = "down"
+		(*st).slaveReadOnly = false
+		(*st).masterReplId = GenerateReplId()
+		let curOff = (*self.fastOffset).Load()
+		if (*st).slaveReplOffset > curOff {
+			(*st).masterReplOffset = (*st).slaveReplOffset
+			(*self.fastOffset).Store((*st).slaveReplOffset)
+		} else {
+			(*st).masterReplOffset = curOff
+		}
+		(*st).backlogHead = 0
+		(*st).backlogLen = 0
+		(*st).backlogStartOffset = (*st).masterReplOffset
+		(*self.isMasterFlag).Store(true)
+		(*self.readOnlyReplicaFlag).Store(false)
+		(*self.backlogActiveFlag).Store(false)
+	}
+
+	pub fun SetReplicaSyncState(self, linkStatus: String, replId: String, offset: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if (*st).role != "slave" {
+			return
+		}
+		(*st).masterLinkStatus = linkStatus
+		if replId.Len() > 0 {
+			(*st).masterReplId = replId
+		}
+		if offset >= 0 {
+			(*st).slaveReplOffset = offset
+		}
+	}
+
+	pub fun AdvanceSlaveOffset(self, deltaBytes: I64) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		(*st).slaveReplOffset += deltaBytes
+		(*st).slaveReplOffset
+	}
+
+	pub fun StopAll(self) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		(*(*st).syncStop).Store(true)
+		let ids = (*st).replicas.Keys()
+		var i: I64 = 0
+		for i < ids.Len() {
+			if let .Some(rp) = (*st).replicas.Get(ids[i]) {
+				(*(*rp).closed).Store(true)
+				(*rp).inbox.Close()
+			}
+			i += 1
+		}
+		(*st).replicas = [:]
+		(*self.hasReplicasFlag).Store(false)
+	}
+
+	/// Formats standard Redis `ROLE` RESP array response.
+	pub fun BuildRoleResp(self) -> RespValue {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if (*st).role == "slave" {
+			return .Array([
+				.Bulk("slave"), .Bulk((*st).masterHost), .Int((*st).masterPort),
+				.Bulk((*st).masterLinkStatus), .Int((*st).slaveReplOffset),
+			])
+		}
+		let reps: List[RespValue] = []
+		let ids = (*st).replicas.Keys()
+		var i: I64 = 0
+		for i < ids.Len() {
+			if let .Some(rp) = (*st).replicas.Get(ids[i]) {
+				let off = (*(*rp).ackOffset).Load()
+				reps.Push(.Array([.Bulk((*rp).peerIp), .Bulk((*rp).listenPort.ToString()), .Bulk(off.ToString())]))
+			}
+			i += 1
+		}
+		.Array([.Bulk("master"), .Int((*self.fastOffset).Load()), .Array(reps)])
+	}
+
+	/// Renders the `# Replication` section for `INFO` / `INFO replication`.
+	pub fun RenderInfoSection(self) -> String {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append("# Replication\r\nrole:")
+		sb.Append((*st).role)
+		sb.Append("\r\n")
+		if (*st).role == "master" {
+			sb.Append("connected_slaves:")
+			sb.AppendI64((*st).replicas.Len())
+			sb.Append("\r\nmaster_replid:")
+			sb.Append((*st).masterReplId)
+			sb.Append("\r\nmaster_repl_offset:")
+			sb.AppendI64((*self.fastOffset).Load())
+			sb.Append("\r\nrepl_backlog_active:1\r\nrepl_backlog_size:")
+			sb.AppendI64(MAX_REPL_BACKLOG_BYTES)
+			sb.Append("\r\nrepl_backlog_first_byte_offset:")
+			sb.AppendI64((*st).backlogStartOffset)
+			sb.Append("\r\nrepl_backlog_histlen:")
+			sb.AppendI64((*st).backlogLen)
+			sb.Append("\r\n")
+		} else {
+			sb.Append("master_host:")
+			sb.Append((*st).masterHost)
+			sb.Append("\r\nmaster_port:")
+			sb.AppendI64((*st).masterPort)
+			sb.Append("\r\nmaster_link_status:")
+			sb.Append((*st).masterLinkStatus)
+			sb.Append("\r\nmaster_replid:")
+			sb.Append((*st).masterReplId)
+			sb.Append("\r\nslave_repl_offset:")
+			sb.AppendI64((*st).slaveReplOffset)
+			sb.Append("\r\nslave_read_only:")
+			sb.Append(if (*st).slaveReadOnly { "1" } else { "0" })
+			sb.Append("\r\n")
+		}
+		sb.Build()
+	}
+}

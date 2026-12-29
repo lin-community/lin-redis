@@ -14,6 +14,7 @@ const RDB_TAG_HASH: U8 = 2u8
 const RDB_TAG_LIST: U8 = 3u8
 const RDB_TAG_SET: U8 = 4u8
 const RDB_TAG_ZSET: U8 = 5u8
+const RDB_TAG_STREAM: U8 = 6u8
 
 fun AppendStrU32(dst: List[U8], s: String) {
 	let raw = s.Bytes()
@@ -108,6 +109,28 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 				for j < entries.Len() {
 					AppendStrU32(raw, entries[j].member)
 					storage_kit.AppendU64LE(raw, entries[j].score.ToBits())
+					j += 1
+				}
+			}
+			.Stream(sr) => {
+				raw.Push(RDB_TAG_STREAM)
+				let lastId = sr.LastId()
+				storage_kit.AppendU64LE(raw, lastId.ms as U64)
+				storage_kit.AppendU64LE(raw, lastId.seq as U64)
+				let entries = sr.AllEntries()
+				storage_kit.AppendU32LE(raw, entries.Len() as U32)
+				var j: I64 = 0
+				for j < entries.Len() {
+					let en = entries[j]
+					storage_kit.AppendU64LE(raw, en.id.ms as U64)
+					storage_kit.AppendU64LE(raw, en.id.seq as U64)
+					storage_kit.AppendU32LE(raw, en.fields.Len() as U32)
+					var fi: I64 = 0
+					for fi < en.fields.Len() {
+						AppendStrU32(raw, en.fields[fi].key)
+						AppendStrU32(raw, en.fields[fi].val)
+						fi += 1
+					}
 					j += 1
 				}
 			}
@@ -256,6 +279,37 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 				j += 1
 			}
 			EntryValue.ZSet(zs)
+		} else if tag == RDB_TAG_STREAM {
+			let lastMs = try ReadU64Checked(rs, pos) as I64
+			let lastSeq = try ReadU64Checked(rs, pos + 8) as I64
+			let n = try ReadU32Checked(rs, pos + 16) as I64
+			pos += 20
+			if n < 0 || n > 10_000_000 {
+				return .Err(RedisErr.New("ERR", "corrupt RDB: invalid stream entry count"))
+			}
+			let sr = RedisStream.WithLastId(lastMs, lastSeq)
+			var j: I64 = 0
+			for j < n {
+				let ems = try ReadU64Checked(rs, pos) as I64
+				let eseq = try ReadU64Checked(rs, pos + 8) as I64
+				let fc = try ReadU32Checked(rs, pos + 16) as I64
+				pos += 20
+				if fc < 0 || fc > MAX_STREAM_FIELDS_PER_ENTRY {
+					return .Err(RedisErr.New("ERR", "corrupt RDB: invalid stream field count"))
+				}
+				let fields = List[StreamField].WithCapacity(fc)
+				var fi: I64 = 0
+				for fi < fc {
+					let fk = try ReadStrU32Checked(rs, pos)
+					let fv = try ReadStrU32Checked(rs, fk.1)
+					fields.Push(StreamField{ key: fk.0; val: fv.0 })
+					pos = fv.1
+					fi += 1
+				}
+				sr.RestoreEntry(StreamEntry{ id: StreamId{ ms: ems; seq: eseq }; fields: fields })
+				j += 1
+			}
+			EntryValue.Stream(sr)
 		} else {
 			return .Err(RedisErr.New("ERR", "corrupt RDB: unknown entry tag"))
 		}
@@ -480,6 +534,22 @@ def AofManager {
 							j += 1
 						}
 						EncodeCommandInto(buf, args)
+					}
+				}
+				.Stream(sr) => {
+					let entries = sr.AllEntries()
+					var j: I64 = 0
+					for j < entries.Len() {
+						let en = entries[j]
+						let args: List[String] = ["XADD", it.key, en.id.ToString()]
+						var fi: I64 = 0
+						for fi < en.fields.Len() {
+							args.Push(en.fields[fi].key)
+							args.Push(en.fields[fi].val)
+							fi += 1
+						}
+						EncodeCommandInto(buf, args)
+						j += 1
 					}
 				}
 			}
