@@ -1,6 +1,7 @@
 //! Optimistic-locking `WATCH`/`MULTI`/`EXEC` session state and thread-safe bounded-queue
 //! real-time `PUB/SUB` broker supporting RESP2 arrays and RESP3 Push frames.
 
+import lin_redis.protocol
 import core.atomic
 
 pub const MAX_TX_QUEUE: I64 = 4096
@@ -80,8 +81,8 @@ struct PubSubInner {
 /// Thread-safe multi-client PUB/SUB hub with non-blocking bounded per-subscriber delivery.
 @When(BuildTarget.HAS_THREADS)
 pub struct PubSubHub {
-	inner: ^PubSubInner
-	lock: StoreLock
+	internal inner: ^PubSubInner
+	internal lock: StoreLock
 }
 
 @When(BuildTarget.HAS_THREADS)
@@ -161,7 +162,7 @@ def PubSubHub {
 				let proto = (*sub).proto
 				if (*sub).channels.Has(channel) {
 					let frame = List[U8].WithCapacity(64 + channel.Len() + payload.Len())
-					EncodeRespInto(frame, .Push([.Bulk("message"), .Bulk(channel), .Bulk(payload)]), proto)
+					protocol.EncodeRespInto(frame, .Push([.Bulk("message"), .Bulk(channel), .Bulk(payload)]), proto)
 					if (*sub).inbox.TrySend(frame) == .Ok {
 						delivered += 1
 					} else {
@@ -175,7 +176,7 @@ def PubSubHub {
 					let pat = pats[pi]
 					if MatchGlob(channel, pat) {
 						let frame = List[U8].WithCapacity(80 + pat.Len() + channel.Len() + payload.Len())
-						EncodeRespInto(
+						protocol.EncodeRespInto(
 							frame,
 							.Push([.Bulk("pmessage"), .Bulk(pat), .Bulk(channel), .Bulk(payload)]),
 							proto,

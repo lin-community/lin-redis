@@ -6,6 +6,7 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import lin_redis.transport
 import otel
 import std.fs
 import std.net
@@ -17,7 +18,7 @@ import tls
 fun SendTcpCmdAndRead(var sock: net.TcpStream, args: List[String]) -> RespValue ! String {
 	let wire = List[U8].WithCapacity(128)
 	EncodeCommandInto(wire, args)
-	if !WriteAllRedis(var sock, wire.AsSlice()) {
+	if !transport.WriteAllRedis(var sock, wire.AsSlice()) {
 		return .Err("tcp write failed")
 	}
 	let buf = List[U8].WithCapacity(4096)

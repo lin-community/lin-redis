@@ -22,8 +22,8 @@ struct WaiterHubInner {
 /// Thread-safe FIFO waiter registry waking blocked `BLPOP`/`BRPOP`/`XREAD BLOCK` clients
 /// immediately upon `LPUSH`/`RPUSH`/`XADD` commits.
 pub struct WaiterHub {
-	inner: ^WaiterHubInner
-	lock: StoreLock
+	internal inner: ^WaiterHubInner
+	internal lock: StoreLock
 }
 
 def WaiterHub {

@@ -1,6 +1,7 @@
 //! Crash-safe AOF (Append-Only File with torn-tail truncation + `BGREWRITEAOF`) and
 //! `lz4` block-compressed + `storage-kit` `Crc32c`-verified RDB snapshots (`SAVE` / `BGSAVE`).
 
+import lin_redis.protocol
 import lz4
 import storage_kit
 import std.fs
@@ -24,14 +25,14 @@ fun AppendStrU32(dst: List[U8], s: String) {
 	}
 }
 
-fun ReadStrU32Checked(data: Slice[U8], off: I64) -> struct(String, I64) ! RedisErr {
+fun ReadStrU32Checked(data: Slice[U8], off: I64) -> struct(String, I64) ! protocol.RedisErr {
 	if off < 0 || data.Len() - off < 4 {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: truncated string length"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated string length"))
 	}
 	let n = storage_kit.ReadU32LE(data, off) as I64
 	let start = off + 4
-	if n < 0 || n > MAX_BULK_BYTES || data.Len() - start < n {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: truncated or oversized string payload"))
+	if n < 0 || n > protocol.MAX_BULK_BYTES || data.Len() - start < n {
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated or oversized string payload"))
 	}
 	let s = if n == 0 {
 		""
@@ -41,16 +42,16 @@ fun ReadStrU32Checked(data: Slice[U8], off: I64) -> struct(String, I64) ! RedisE
 	.Ok(.(s, start + n))
 }
 
-fun ReadU32Checked(data: Slice[U8], off: I64) -> U32 ! RedisErr {
+fun ReadU32Checked(data: Slice[U8], off: I64) -> U32 ! protocol.RedisErr {
 	if off < 0 || data.Len() - off < 4 {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: truncated U32"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated U32"))
 	}
 	.Ok(storage_kit.ReadU32LE(data, off))
 }
 
-fun ReadU64Checked(data: Slice[U8], off: I64) -> U64 ! RedisErr {
+fun ReadU64Checked(data: Slice[U8], off: I64) -> U64 ! protocol.RedisErr {
 	if off < 0 || data.Len() - off < 8 {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: truncated U64"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated U64"))
 	}
 	.Ok(storage_kit.ReadU64LE(data, off))
 }
@@ -167,20 +168,20 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 
 /// Verifies magic + dual `Crc32c`, LZ4-decompresses, and restores an RDB blob into `store`.
 /// Any 1-bit flip in header or compressed payload immediately returns `.Err(...)`.
-pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! RedisErr {
+pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! protocol.RedisErr {
 	if data.Len() < RDB_HEADER_LEN {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: file shorter than 24B header"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: file shorter than 24B header"))
 	}
 	let magic = String.FromBytes(data[0..8])
 	if magic != RDB_MAGIC {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: magic mismatch"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: magic mismatch"))
 	}
 	let rawLen = try ReadU32Checked(data, 8) as I64
 	let compLen = try ReadU32Checked(data, 12) as I64
 	let storedRawCrc = try ReadU32Checked(data, 16)
 	let storedFileCrc = try ReadU32Checked(data, 20)
 	if rawLen < 0 || rawLen > MAX_RDB_RAW_BYTES || compLen < 0 || data.Len() - RDB_HEADER_LEN != compLen {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: invalid length fields"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid length fields"))
 	}
 	var fcrc = storage_kit.Crc32cUpdate(0xFFFFFFFFu32, data[0..20])
 	if compLen > 0 {
@@ -188,7 +189,7 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 	}
 	let actualFileCrc = fcrc ^ 0xFFFFFFFFu32
 	if actualFileCrc != storedFileCrc {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: file CRC32C checksum mismatch (1-bit tamper detected)"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: file CRC32C checksum mismatch (1-bit tamper detected)"))
 	}
 
 	let compList = List[U8].WithCapacity(compLen)
@@ -197,20 +198,20 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 	}
 	let raw = match lz4.DecompressBlock(compList, rawLen) {
 		.Ok(b) => b
-		.Err(e) => return .Err(RedisErr.New("ERR", "corrupt RDB: LZ4 decompression failed: " + e.ToString()))
+		.Err(e) => return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: LZ4 decompression failed: " + e.ToString()))
 	}
 	if raw.Len() != rawLen {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: decompressed length mismatch"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: decompressed length mismatch"))
 	}
 	let actualRawCrc = storage_kit.Crc32c(raw.AsSlice())
 	if actualRawCrc != storedRawCrc {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: uncompressed payload CRC32C mismatch"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: uncompressed payload CRC32C mismatch"))
 	}
 
 	let rs = raw.AsSlice()
 	let count = try ReadU32Checked(rs, 0) as I64
 	if count < 0 || count > 10_000_000 {
-		return .Err(RedisErr.New("ERR", "corrupt RDB: invalid entry count"))
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid entry count"))
 	}
 	let items = List[SnapshotItem].WithCapacity(count)
 	var pos: I64 = 4
@@ -221,7 +222,7 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 		let expMs = try ReadU64Checked(rs, pos) as I64
 		pos += 8
 		if rs.Len() - pos < 1 {
-			return .Err(RedisErr.New("ERR", "corrupt RDB: truncated value tag"))
+			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated value tag"))
 		}
 		let tag = rs[pos]
 		pos += 1
@@ -285,7 +286,7 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 			let n = try ReadU32Checked(rs, pos + 16) as I64
 			pos += 20
 			if n < 0 || n > 10_000_000 {
-				return .Err(RedisErr.New("ERR", "corrupt RDB: invalid stream entry count"))
+				return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid stream entry count"))
 			}
 			let sr = RedisStream.WithLastId(lastMs, lastSeq)
 			var j: I64 = 0
@@ -295,7 +296,7 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 				let fc = try ReadU32Checked(rs, pos + 16) as I64
 				pos += 20
 				if fc < 0 || fc > MAX_STREAM_FIELDS_PER_ENTRY {
-					return .Err(RedisErr.New("ERR", "corrupt RDB: invalid stream field count"))
+					return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid stream field count"))
 				}
 				let fields = List[StreamField].WithCapacity(fc)
 				var fi: I64 = 0
@@ -311,7 +312,7 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 			}
 			EntryValue.Stream(sr)
 		} else {
-			return .Err(RedisErr.New("ERR", "corrupt RDB: unknown entry tag"))
+			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: unknown entry tag"))
 		}
 		items.Push(SnapshotItem{
 			key: kp.0
@@ -329,26 +330,26 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 	.Ok(items.Len())
 }
 
-pub fun SaveRdbFile(store: RedisStore, path: String, nowMs: I64) -> I64 ! RedisErr {
+pub fun SaveRdbFile(store: RedisStore, path: String, nowMs: I64) -> I64 ! protocol.RedisErr {
 	let blob = EncodeRdbBytes(store, nowMs)
 	let tmpPath = path + ".tmp"
 	match fs.WriteBytes(tmpPath, blob.AsSlice()) {
 		.Ok(_) => {}
-		.Err(e) => return .Err(RedisErr.New("ERR", "RDB write failed: " + e.ToString()))
+		.Err(e) => return .Err(protocol.RedisErr.New("ERR", "RDB write failed: " + e.ToString()))
 	}
 	match fs.Rename(tmpPath, path) {
 		.Ok(_) => .Ok(blob.Len())
-		.Err(e) => .Err(RedisErr.New("ERR", "RDB rename failed: " + e.ToString()))
+		.Err(e) => .Err(protocol.RedisErr.New("ERR", "RDB rename failed: " + e.ToString()))
 	}
 }
 
-pub fun LoadRdbFile(store: RedisStore, path: String, nowMs: I64) -> I64 ! RedisErr {
+pub fun LoadRdbFile(store: RedisStore, path: String, nowMs: I64) -> I64 ! protocol.RedisErr {
 	if !fs.Exists(path) {
 		return .Ok(0)
 	}
 	let raw = match fs.ReadBytes(path) {
 		.Ok(b) => b
-		.Err(e) => return .Err(RedisErr.New("ERR", "RDB read failed: " + e.ToString()))
+		.Err(e) => return .Err(protocol.RedisErr.New("ERR", "RDB read failed: " + e.ToString()))
 	}
 	DecodeRdbBytes(store, raw.AsSlice(), nowMs)
 }
@@ -361,11 +362,11 @@ struct AofInner {
 }
 
 pub struct AofManager {
-	inner: ^AofInner
-	lock: StoreLock
+	internal inner: ^AofInner
+	internal lock: StoreLock
 }
 
-fun AppendBytesToFile(path: String, data: Slice[U8]) {
+pub fun AppendBytesToFile(path: String, data: Slice[U8]) {
 	if data.Len() == 0 {
 		return
 	}
@@ -407,7 +408,7 @@ def AofManager {
 			return
 		}
 		let buf = List[U8].WithCapacity(64)
-		EncodeCommandInto(buf, args)
+		protocol.EncodeCommandInto(buf, args)
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		AppendBytesToFile((*self.inner).path, buf.AsSlice())
@@ -420,7 +421,7 @@ def AofManager {
 		let buf = List[U8].WithCapacity(cmds.Len() * 64)
 		var i: I64 = 0
 		for i < cmds.Len() {
-			EncodeCommandInto(buf, cmds[i])
+			protocol.EncodeCommandInto(buf, cmds[i])
 			i += 1
 		}
 		self.lock.Lock()
@@ -430,21 +431,21 @@ def AofManager {
 
 	/// Replays an AOF file into `store`, safely truncating any incomplete/torn trailing command
 	/// left by a hard crash (`kill -9`). Returns `(replayedCommands, truncatedTailBytes)`.
-	pub fun ReplayAndTruncate(self, store: RedisStore, nowMs: I64) -> struct(I64, I64) ! RedisErr {
+	pub fun ReplayAndTruncate(self, store: RedisStore, nowMs: I64) -> struct(I64, I64) ! protocol.RedisErr {
 		let path = (*self.inner).path
 		if !(*self.inner).enabled || !fs.Exists(path) {
 			return .Ok(.(0, 0))
 		}
 		let raw = match fs.ReadBytes(path) {
 			.Ok(b) => b
-			.Err(e) => return .Err(RedisErr.New("ERR", "AOF read failed: " + e.ToString()))
+			.Err(e) => return .Err(protocol.RedisErr.New("ERR", "AOF read failed: " + e.ToString()))
 		}
 		let sl = raw.AsSlice()
 		var pos: I64 = 0
 		var replayed: I64 = 0
 		var validEnd: I64 = 0
 		for pos < sl.Len() {
-			match ParseCommandFrame(sl, pos) {
+			match protocol.ParseCommandFrame(sl, pos) {
 				.Ok(.Some(pair)) => {
 					if pair.0.Len() > 0 {
 						_ = store.Execute(pair.0, nowMs)
@@ -475,7 +476,7 @@ def AofManager {
 	}
 
 	/// Compacts the AOF file from live store state (`REWRITEAOF` / `BGREWRITEAOF`).
-	pub fun Rewrite(self, store: RedisStore, nowMs: I64) -> I64 ! RedisErr {
+	pub fun Rewrite(self, store: RedisStore, nowMs: I64) -> I64 ! protocol.RedisErr {
 		if !(*self.inner).enabled {
 			return .Ok(0)
 		}
@@ -485,7 +486,7 @@ def AofManager {
 		for i < items.Len() {
 			let it = items[i]
 			match it.entry.val {
-				.Str(s) => EncodeCommandInto(buf, ["SET", it.key, s])
+				.Str(s) => protocol.EncodeCommandInto(buf, ["SET", it.key, s])
 				.Hash(hm) => {
 					let ks = hm.Keys()
 					if ks.Len() > 0 {
@@ -496,7 +497,7 @@ def AofManager {
 							args.Push(hm.GetOr(ks[j], ""))
 							j += 1
 						}
-						EncodeCommandInto(buf, args)
+						protocol.EncodeCommandInto(buf, args)
 					}
 				}
 				.List(dq) => {
@@ -508,7 +509,7 @@ def AofManager {
 							args.Push(elems[j])
 							j += 1
 						}
-						EncodeCommandInto(buf, args)
+						protocol.EncodeCommandInto(buf, args)
 					}
 				}
 				.Set(sm) => {
@@ -520,7 +521,7 @@ def AofManager {
 							args.Push(ks[j])
 							j += 1
 						}
-						EncodeCommandInto(buf, args)
+						protocol.EncodeCommandInto(buf, args)
 					}
 				}
 				.ZSet(zs) => {
@@ -529,11 +530,11 @@ def AofManager {
 						let args: List[String] = ["ZADD", it.key]
 						var j: I64 = 0
 						for j < entries.Len() {
-							args.Push(FormatScore(entries[j].score))
+							args.Push(protocol.FormatScore(entries[j].score))
 							args.Push(entries[j].member)
 							j += 1
 						}
-						EncodeCommandInto(buf, args)
+						protocol.EncodeCommandInto(buf, args)
 					}
 				}
 				.Stream(sr) => {
@@ -548,13 +549,13 @@ def AofManager {
 							args.Push(en.fields[fi].val)
 							fi += 1
 						}
-						EncodeCommandInto(buf, args)
+						protocol.EncodeCommandInto(buf, args)
 						j += 1
 					}
 				}
 			}
 			if it.entry.expiresAtMs > 0 {
-				EncodeCommandInto(buf, ["PEXPIREAT", it.key, it.entry.expiresAtMs.ToString()])
+				protocol.EncodeCommandInto(buf, ["PEXPIREAT", it.key, it.entry.expiresAtMs.ToString()])
 			}
 			i += 1
 		}
@@ -563,11 +564,11 @@ def AofManager {
 		let tmp = (*self.inner).path + ".tmp"
 		match fs.WriteBytes(tmp, buf.AsSlice()) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(RedisErr.New("ERR", "AOF rewrite failed: " + e.ToString()))
+			.Err(e) => return .Err(protocol.RedisErr.New("ERR", "AOF rewrite failed: " + e.ToString()))
 		}
 		match fs.Rename(tmp, (*self.inner).path) {
 			.Ok(_) => .Ok(items.Len())
-			.Err(e) => .Err(RedisErr.New("ERR", "AOF rewrite rename failed: " + e.ToString()))
+			.Err(e) => .Err(protocol.RedisErr.New("ERR", "AOF rewrite rename failed: " + e.ToString()))
 		}
 	}
 }

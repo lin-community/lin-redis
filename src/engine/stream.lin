@@ -2,6 +2,7 @@
 //! with strictly monotonic `<ms>-<seq>` ID generation/validation, bounded `MAXLEN` trimming,
 //! and exact RDB/AOF persistence roundtrip support.
 
+import lin_redis.protocol
 import std.strings
 
 pub const MAX_STREAM_FIELDS_PER_ENTRY: I64 = 4096
@@ -154,8 +155,8 @@ pub struct StreamEntry {
 }
 
 def StreamEntry {
-	pub fun ToResp(self) -> RespValue {
-		let flat = List[RespValue].WithCapacity(self.fields.Len() * 2)
+	pub fun ToResp(self) -> protocol.RespValue {
+		let flat = List[protocol.RespValue].WithCapacity(self.fields.Len() * 2)
 		var i: I64 = 0
 		for i < self.fields.Len() {
 			flat.Push(.Bulk(self.fields[i].key))
@@ -175,7 +176,7 @@ struct StreamInner {
 
 /// Ordered Redis Stream supporting O(1) append & head trim, range scans, and deletion.
 pub struct RedisStream {
-	inner: ^StreamInner
+	internal inner: ^StreamInner
 }
 
 def RedisStream {
@@ -211,7 +212,7 @@ def RedisStream {
 		StreamId{ ms: (*st).lastMs; seq: (*st).lastSeq }
 	}
 
-	fun CompactIfNeeded(st: ^StreamInner) {
+	internal fun CompactIfNeeded(st: ^StreamInner) {
 		if (*st).head >= 64 && (*st).head * 2 >= (*st).entries.Len() {
 			let rem = (*st).entries.Len() - (*st).head
 			let next = List[StreamEntry].WithCapacity(rem + 16)
@@ -227,9 +228,15 @@ def RedisStream {
 
 	/// Appends a new entry with auto-generated (`"*"`) or explicit `<ms>-<seq>` ID.
 	/// Enforces strict monotonicity (`id > lastId`, `id > 0-0`).
-	pub fun Add(self, idSpec: String, fields: List[StreamField], nowMs: I64, maxLen: I64) -> StreamId ! RedisErr {
+	pub fun Add(
+		self,
+		idSpec: String,
+		fields: List[StreamField],
+		nowMs: I64,
+		maxLen: I64,
+	) -> StreamId ! protocol.RedisErr {
 		if fields.Len() == 0 || fields.Len() > MAX_STREAM_FIELDS_PER_ENTRY {
-			return .Err(RedisErr.New("ERR", "invalid stream field count"))
+			return .Err(protocol.RedisErr.New("ERR", "invalid stream field count"))
 		}
 		let st = self.inner
 		let newId = if idSpec == "*" {
@@ -240,21 +247,24 @@ def RedisStream {
 				StreamId{ ms: curMs; seq: 0 }
 			} else {
 				if (*st).lastSeq >= STREAM_ID_MAX_PART {
-					return .Err(RedisErr.New("ERR", "The stream has exhausted the last possible ID"))
+					return .Err(protocol.RedisErr.New("ERR", "The stream has exhausted the last possible ID"))
 				}
 				StreamId{ ms: (*st).lastMs; seq: (*st).lastSeq + 1 }
 			}
 		} else {
 			let parsed = match StreamId.ParseExact(idSpec) {
 				.Some(id) => id
-				.None => return .Err(RedisErr.New("ERR", "Invalid stream ID specified as stream command argument"))
+				.None => return .Err(protocol.RedisErr.New("ERR", "Invalid stream ID specified as stream command argument"))
 			}
 			if parsed.ms == 0 && parsed.seq == 0 {
-				return .Err(RedisErr.New("ERR", "The ID specified in XADD must be greater than 0-0"))
+				return .Err(protocol.RedisErr.New("ERR", "The ID specified in XADD must be greater than 0-0"))
 			}
 			let last = StreamId{ ms: (*st).lastMs; seq: (*st).lastSeq }
 			if parsed.Compare(last) <= 0 {
-				return .Err(RedisErr.New("ERR", "The ID specified in XADD is equal or smaller than the target stream top item"))
+				return .Err(protocol.RedisErr.New(
+					"ERR",
+					"The ID specified in XADD is equal or smaller than the target stream top item",
+				))
 			}
 			parsed
 		}

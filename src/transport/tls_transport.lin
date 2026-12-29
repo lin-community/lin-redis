@@ -3,6 +3,7 @@
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
+import lin_redis.protocol
 import otel
 import std.net
 import std.time
@@ -30,27 +31,27 @@ def RedisTlsConfig {
 
 	/// Strictly validates TLS 1.3 & optional mTLS PEM credentials (fail-closed on any partial
 	/// config, invalid PEM, or `requireClientAuth` without valid client CA certificates).
-	pub fun BuildValidatedServerConfig(self) -> tls.TlsServerConfig ! RedisErr {
+	pub fun BuildValidatedServerConfig(self) -> tls.TlsServerConfig ! protocol.RedisErr {
 		if self.listenAddr.Len() == 0 {
-			return .Err(RedisErr.New("ERR", "TLS credentials provided without tlsListenAddr"))
+			return .Err(protocol.RedisErr.New("ERR", "TLS credentials provided without tlsListenAddr"))
 		}
 		if self.certPem.Len() == 0 || self.keyPem.Len() == 0 {
-			return .Err(RedisErr.New("ERR", "TLS requires both certPem and keyPem"))
+			return .Err(protocol.RedisErr.New("ERR", "TLS requires both certPem and keyPem"))
 		}
 		var cfg = match tls.TlsServerConfig.FromEd25519Pem(self.certPem, self.keyPem) {
 			.Ok(c) => c
-			.Err(e) => return .Err(RedisErr.New("ERR", "invalid TLS server PEM: " + e))
+			.Err(e) => return .Err(protocol.RedisErr.New("ERR", "invalid TLS server PEM: " + e))
 		}
 		if self.requireClientAuth {
 			if self.clientRootCaPem.Len() == 0 {
-				return .Err(RedisErr.New("ERR", "TLS requireClientAuth requires clientRootCaPem"))
+				return .Err(protocol.RedisErr.New("ERR", "TLS requireClientAuth requires clientRootCaPem"))
 			}
 			let cas = match tls.ParseX509PemBundle(self.clientRootCaPem) {
 				.Ok(cs) => cs
-				.Err(e) => return .Err(RedisErr.New("ERR", "invalid TLS clientRootCaPem: " + e))
+				.Err(e) => return .Err(protocol.RedisErr.New("ERR", "invalid TLS clientRootCaPem: " + e))
 			}
 			if cas.Len() == 0 {
-				return .Err(RedisErr.New("ERR", "TLS clientRootCaPem contains no certificates"))
+				return .Err(protocol.RedisErr.New("ERR", "TLS clientRootCaPem contains no certificates"))
 			}
 			cfg.requireClientAuth = true
 			cfg.clientRootCaPem = self.clientRootCaPem
@@ -191,4 +192,21 @@ def RedisObservability {
 			sp.End()
 		}
 	}
+}
+
+pub fun WriteAllRedis(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	let n = data.Len()
+	for pos < n {
+		match stream.Write(data[pos..n]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				pos += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
 }

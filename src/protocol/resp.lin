@@ -63,7 +63,7 @@ def RespValue {
 	}
 }
 
-fun FindCrlf(buf: Slice[U8], start: I64) -> I64 {
+internal fun FindCrlf(buf: Slice[U8], start: I64) -> I64 {
 	let n = buf.Len()
 	var i = start
 	for n - i >= 2 {

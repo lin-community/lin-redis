@@ -4,6 +4,8 @@
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
+import lin_redis.engine
+import lin_redis.protocol
 import core.atomic
 import std.rand
 import std.strings
@@ -18,7 +20,7 @@ pub fun GenerateReplId() -> String {
 		.Err(_) => {
 			// Deterministic fallback using monotonic nanos if OS RNG unavailable
 			let out = List[U8].WithCapacity(20)
-			var x = NowMillis() ^ 0x5A3C96F112345678
+			var x = engine.NowMillis() ^ 0x5A3C96F112345678
 			var i: I64 = 0
 			for i < 20 {
 				x = x * 6364136223846793005 + 1442695040888963407
@@ -59,7 +61,7 @@ def ReplicaLink {
 			listenPort: listenPort
 			inbox: Channel[List[U8]].New(REPLICA_QUEUE_CAP)
 			ackOffset: box atomic.I64.New(startOffset)
-			lastAckMs: box atomic.I64.New(NowMillis())
+			lastAckMs: box atomic.I64.New(engine.NowMillis())
 			closed: box atomic.Bool.New(false)
 		}
 	}
@@ -86,13 +88,13 @@ struct ReplInner {
 
 /// Thread-safe replication state coordinator shared across all connections on a `RedisServer`.
 pub struct ReplicationManager {
-	inner: ^ReplInner
-	lock: StoreLock
-	isMasterFlag: ^atomic.Bool
-	readOnlyReplicaFlag: ^atomic.Bool
-	hasReplicasFlag: ^atomic.Bool
-	backlogActiveFlag: ^atomic.Bool
-	fastOffset: ^atomic.I64
+	internal inner: ^ReplInner
+	internal lock: engine.StoreLock
+	internal isMasterFlag: ^atomic.Bool
+	internal readOnlyReplicaFlag: ^atomic.Bool
+	internal hasReplicasFlag: ^atomic.Bool
+	internal backlogActiveFlag: ^atomic.Bool
+	internal fastOffset: ^atomic.I64
 }
 
 def ReplicationManager {
@@ -115,7 +117,7 @@ def ReplicationManager {
 				slaveReadOnly: true
 				syncStop: box atomic.Bool.New(true)
 			}
-			lock: StoreLock.New()
+			lock: engine.StoreLock.New()
 			isMasterFlag: box atomic.Bool.New(true)
 			readOnlyReplicaFlag: box atomic.Bool.New(false)
 			hasReplicasFlag: box atomic.Bool.New(false)
@@ -202,7 +204,7 @@ def ReplicationManager {
 			return
 		}
 		let wire = List[U8].WithCapacity(64)
-		EncodeCommandInto(wire, args)
+		protocol.EncodeCommandInto(wire, args)
 		self.PropagateRawSlice(wire.AsSlice())
 	}
 
@@ -213,7 +215,7 @@ def ReplicationManager {
 		let wire = List[U8].WithCapacity(cmds.Len() * 64)
 		var i: I64 = 0
 		for i < cmds.Len() {
-			EncodeCommandInto(wire, cmds[i])
+			protocol.EncodeCommandInto(wire, cmds[i])
 			i += 1
 		}
 		self.PropagateRawSlice(wire.AsSlice())
@@ -353,7 +355,7 @@ def ReplicationManager {
 
 	pub fun UpdateReplicaAck(self, link: ^ReplicaLink, offset: I64) {
 		(*(*link).ackOffset).Store(offset)
-		(*(*link).lastAckMs).Store(NowMillis())
+		(*(*link).lastAckMs).Store(engine.NowMillis())
 	}
 
 	/// Configures this server to replicate from `host:port`, cancelling any prior sync loop.
@@ -446,7 +448,7 @@ def ReplicationManager {
 	}
 
 	/// Formats standard Redis `ROLE` RESP array response.
-	pub fun BuildRoleResp(self) -> RespValue {
+	pub fun BuildRoleResp(self) -> protocol.RespValue {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		let st = self.inner
@@ -456,7 +458,7 @@ def ReplicationManager {
 				.Bulk((*st).masterLinkStatus), .Int((*st).slaveReplOffset),
 			])
 		}
-		let reps: List[RespValue] = []
+		let reps: List[protocol.RespValue] = []
 		let ids = (*st).replicas.Keys()
 		var i: I64 = 0
 		for i < ids.Len() {

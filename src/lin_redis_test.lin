@@ -5,6 +5,7 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import lin_redis.engine
 import core.atomic
 import std.fs
 import std.net
@@ -267,7 +268,7 @@ pub fun TestWatchMultiExecConcurrentConflictAndPersistence(t: ^testing.Test) {
 	aof.AppendCommand(["SET", "survive", "yes"])
 	aof.AppendCommand(["INCR", "hits"])
 	// Append a simulated mid-write torn command tail!
-	AppendBytesToFile(aofPath, "*3\r\n$3\r\nSET\r\n$4\r\ntorn\r\n$10\r\nhalf".Bytes())
+	engine.AppendBytesToFile(aofPath, "*3\r\n$3\r\nSET\r\n$4\r\ntorn\r\n$10\r\nhalf".Bytes())
 
 	let s3 = RedisStore.New(StoreConfig.Default())
 	match aof.ReplayAndTruncate(s3, now) {

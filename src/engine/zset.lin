@@ -34,7 +34,7 @@ struct ZSetInner {
 
 /// Redis Sorted Set combining an `O(log N)` indexed SkipList with an `O(1)` member-score HashMap.
 pub struct ZSet {
-	inner: ^ZSetInner
+	internal inner: ^ZSetInner
 }
 
 fun CompareZKey(scoreA: F64, memberA: String, scoreB: F64, memberB: String) -> I64 {
@@ -89,7 +89,7 @@ def ZSet {
 		(*self.inner).scores.Get(member)
 	}
 
-	fun RandomLevel(st: ^ZSetInner) -> I64 {
+	internal fun RandomLevel(st: ^ZSetInner) -> I64 {
 		var lvl: I64 = 1
 		var x = (*st).rngState
 		for lvl < ZSL_MAX_LEVEL {
@@ -105,7 +105,7 @@ def ZSet {
 		lvl
 	}
 
-	fun AllocNode(st: ^ZSetInner, member: String, score: F64, lvl: I64) -> I64 {
+	internal fun AllocNode(st: ^ZSetInner, member: String, score: F64, lvl: I64) -> I64 {
 		if (*st).freeList.Len() > 0 {
 			let idx = (*st).freeList[(*st).freeList.Len() - 1]
 			_ = (*st).freeList.Pop()
@@ -131,7 +131,7 @@ def ZSet {
 		idx
 	}
 
-	fun InsertNode(st: ^ZSetInner, member: String, score: F64) {
+	internal fun InsertNode(st: ^ZSetInner, member: String, score: F64) {
 		var update = Array[I64, 32].Zero()
 		var rank = Array[I64, 32].Zero()
 		var x = (*st).head
@@ -195,7 +195,7 @@ def ZSet {
 		(*st).length += 1
 	}
 
-	fun DeleteNode(st: ^ZSetInner, member: String, score: F64) -> Bool {
+	internal fun DeleteNode(st: ^ZSetInner, member: String, score: F64) -> Bool {
 		var update = Array[I64, 32].Zero()
 		var x = (*st).head
 		var i = (*st).level - 1
@@ -340,7 +340,7 @@ def ZSet {
 		}
 	}
 
-	fun NodeAtRank(st: ^ZSetInner, rank1Based: I64) -> I64 {
+	internal fun NodeAtRank(st: ^ZSetInner, rank1Based: I64) -> I64 {
 		var traversed: I64 = 0
 		var x = (*st).head
 		var i = (*st).level - 1

@@ -1,0 +1,155 @@
+//! `lin-redis` root facade re-exporting public protocol, engine, replication, transport, and server APIs.
+
+import lin_redis.engine
+import lin_redis.protocol
+import lin_redis.replication
+import lin_redis.server
+import lin_redis.transport
+
+// --- protocol ---
+pub type RedisErr = protocol.RedisErr
+pub type RespMapPair = protocol.RespMapPair
+pub type RespValue = protocol.RespValue
+pub const MAX_BULK_BYTES: I64 = protocol.MAX_BULK_BYTES
+pub const MAX_ARRAY_LEN: I64 = protocol.MAX_ARRAY_LEN
+pub const MAX_NESTING_DEPTH: I64 = protocol.MAX_NESTING_DEPTH
+pub const MAX_PIPELINE_BUF: I64 = protocol.MAX_PIPELINE_BUF
+pub const MAX_INLINE_LINE: I64 = protocol.MAX_INLINE_LINE
+
+pub fun ParseCommandFrameInto(buf: Slice[U8], off: I64, args: List[String]) -> ?I64 ! protocol.RedisErr {
+	protocol.ParseCommandFrameInto(buf, off, args)
+}
+
+pub fun ParseCommandFrame(buf: Slice[U8], off: I64) -> ?struct(List[String], I64) ! protocol.RedisErr {
+	protocol.ParseCommandFrame(buf, off)
+}
+
+pub fun ParseRespValue(buf: Slice[U8], off: I64, depth: I64) -> ?struct(protocol.RespValue, I64) ! protocol.RedisErr {
+	protocol.ParseRespValue(buf, off, depth)
+}
+
+pub fun AppendCrlf(dst: List[U8]) {
+	protocol.AppendCrlf(dst)
+}
+
+pub fun AppendI64Ascii(dst: List[U8], val0: I64) {
+	protocol.AppendI64Ascii(dst, val0)
+}
+
+pub fun EncodeBulkInto(dst: List[U8], s: String) {
+	protocol.EncodeBulkInto(dst, s)
+}
+
+pub fun EncodeCommandInto(dst: List[U8], args: List[String]) {
+	protocol.EncodeCommandInto(dst, args)
+}
+
+pub fun EncodeRespInto(dst: List[U8], val: protocol.RespValue, proto: I64) {
+	protocol.EncodeRespInto(dst, val, proto)
+}
+
+pub fun FormatScore(f: F64) -> String {
+	protocol.FormatScore(f)
+}
+
+// --- engine ---
+pub type ZSetEntry = engine.ZSetEntry
+pub type ZSet = engine.ZSet
+pub type StreamId = engine.StreamId
+pub type StreamField = engine.StreamField
+pub type StreamEntry = engine.StreamEntry
+pub type RedisStream = engine.RedisStream
+pub const MAX_STREAM_FIELDS_PER_ENTRY: I64 = engine.MAX_STREAM_FIELDS_PER_ENTRY
+pub const STREAM_ID_MAX_PART: I64 = engine.STREAM_ID_MAX_PART
+pub type StoreLock = engine.StoreLock
+pub type StoreLock = engine.StoreLock
+pub type ListDeque = engine.ListDeque
+pub type EntryValue = engine.EntryValue
+pub type KeyEntry = engine.KeyEntry
+pub type SnapshotItem = engine.SnapshotItem
+pub type StoreConfig = engine.StoreConfig
+pub type RedisMetrics = engine.RedisMetrics
+pub type RedisStore = engine.RedisStore
+pub type ParsedXRead = engine.ParsedXRead
+pub const MAX_KEYS_RESULT: I64 = engine.MAX_KEYS_RESULT
+pub const MAX_SCAN_COUNT: I64 = engine.MAX_SCAN_COUNT
+
+pub fun NowMillis() -> I64 {
+	engine.NowMillis()
+}
+
+pub fun MatchGlob(text: String, pattern: String) -> Bool {
+	engine.MatchGlob(text, pattern)
+}
+
+pub fun ParseXReadArgs(args: List[String]) -> engine.ParsedXRead ! protocol.RedisErr {
+	engine.ParseXReadArgs(args)
+}
+
+pub fun IsMutatingRedisCommand(cmd: String) -> Bool {
+	engine.IsMutatingRedisCommand(cmd)
+}
+
+pub type AofManager = engine.AofManager
+pub const MAX_RDB_RAW_BYTES: I64 = engine.MAX_RDB_RAW_BYTES
+
+pub fun EncodeRdbBytes(store: engine.RedisStore, nowMs: I64) -> List[U8] {
+	engine.EncodeRdbBytes(store, nowMs)
+}
+
+pub fun DecodeRdbBytes(store: engine.RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! protocol.RedisErr {
+	engine.DecodeRdbBytes(store, data, nowMs)
+}
+
+pub fun SaveRdbFile(store: engine.RedisStore, path: String, nowMs: I64) -> I64 ! protocol.RedisErr {
+	engine.SaveRdbFile(store, path, nowMs)
+}
+
+pub fun LoadRdbFile(store: engine.RedisStore, path: String, nowMs: I64) -> I64 ! protocol.RedisErr {
+	engine.LoadRdbFile(store, path, nowMs)
+}
+
+pub type WaiterHub = engine.WaiterHub
+
+pub fun WaitOnNotifyChannel(ch: Channel[Bool], timeoutMs: I64, startMs: I64, stopped: ^atomic.Bool) -> Bool {
+	engine.WaitOnNotifyChannel(ch, timeoutMs, startMs, stopped)
+}
+
+pub type TxSession = engine.TxSession
+pub type SubHandle = engine.SubHandle
+pub type PubSubHub = engine.PubSubHub
+pub const MAX_TX_QUEUE: I64 = engine.MAX_TX_QUEUE
+pub const SUBSCRIBER_QUEUE_CAP: I64 = engine.SUBSCRIBER_QUEUE_CAP
+
+// --- replication ---
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type ReplicaLink = replication.ReplicaLink
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type ReplicationManager = replication.ReplicationManager
+pub const MAX_REPL_BACKLOG_BYTES: I64 = replication.MAX_REPL_BACKLOG_BYTES
+pub const REPLICA_QUEUE_CAP: I64 = replication.REPLICA_QUEUE_CAP
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub fun GenerateReplId() -> String {
+	replication.GenerateReplId()
+}
+
+// --- transport ---
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type RedisTlsConfig = transport.RedisTlsConfig
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type RedisConn = transport.RedisConn
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type RedisObservability = transport.RedisObservability
+
+// --- server ---
+pub type AuthRateLimiter = server.AuthRateLimiter
+pub type ServerConfig = server.ServerConfig
+pub type RedisServer = server.RedisServer
+pub const MAX_AUTH_FAILS_PER_WINDOW: I64 = server.MAX_AUTH_FAILS_PER_WINDOW
+pub const AUTH_WINDOW_MS: I64 = server.AUTH_WINDOW_MS
+pub const MAX_TRACKED_AUTH_IPS: I64 = server.MAX_TRACKED_AUTH_IPS
+
+pub fun VerifyAuthPassword(provided: String, expected: String) -> Bool {
+	server.VerifyAuthPassword(provided, expected)
+}

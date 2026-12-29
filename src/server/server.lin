@@ -3,6 +3,10 @@
 //! `PSYNC` replication, `WATCH`/`MULTI`/`EXEC`, real-time `PUB/SUB`, AOF + LZ4/CRC32C RDB
 //! persistence, Prometheus metrics, and OpenTelemetry tracing hooks.
 
+import lin_redis.engine
+import lin_redis.protocol
+import lin_redis.replication
+import lin_redis.transport
 import core.atomic
 import otel
 import std.crypto
@@ -53,14 +57,14 @@ struct AuthFailBucket {
 
 /// Bounded per-IP failed AUTH attempt rate limiter against password brute-forcing.
 pub struct AuthRateLimiter {
-	buckets: ^Map[String, AuthFailBucket]
-	lock: StoreLock
+	internal buckets: ^Map[String, AuthFailBucket]
+	internal lock: engine.StoreLock
 }
 
 def AuthRateLimiter {
 	pub fun New() -> AuthRateLimiter {
 		let m: Map[String, AuthFailBucket] = [:]
-		AuthRateLimiter{ buckets: box m; lock: StoreLock.New() }
+		AuthRateLimiter{ buckets: box m; lock: engine.StoreLock.New() }
 	}
 
 	pub fun IsBlocked(self, ip: String, nowMs: I64) -> Bool {
@@ -105,7 +109,7 @@ pub struct ServerConfig {
 	pub maxKeys: I64
 	pub maxMemoryBytes: I64
 	pub maxConns: I64
-	pub tls: RedisTlsConfig = RedisTlsConfig{}
+	pub tls: transport.RedisTlsConfig = transport.RedisTlsConfig{}
 	pub masterAuth: String = ""
 	pub replicaOfHost: String = ""
 	pub replicaOfPort: I64 = 0
@@ -121,7 +125,7 @@ def ServerConfig {
 			maxKeys: 0
 			maxMemoryBytes: 0
 			maxConns: 512
-			tls: RedisTlsConfig.Disabled()
+			tls: transport.RedisTlsConfig.Disabled()
 			masterAuth: ""
 			replicaOfHost: ""
 			replicaOfPort: 0
@@ -133,30 +137,30 @@ def ServerConfig {
 /// Master-Replica PSYNC replication, Prometheus metrics, and OpenTelemetry tracing.
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub struct RedisServer {
-	pub store: RedisStore
-	pub hub: PubSubHub
-	pub aof: AofManager
+	pub store: engine.RedisStore
+	pub hub: engine.PubSubHub
+	pub aof: engine.AofManager
 	pub authLimiter: AuthRateLimiter
-	pub waiters: WaiterHub
-	pub repl: ReplicationManager
-	pub obs: RedisObservability
-	config: ServerConfig
-	rdbPath: String
-	listener: ?net.TcpListener
-	boundPort: U16
-	tlsListener: ?net.TcpListener
-	tlsServerCfg: ?tls.TlsServerConfig
-	tlsBoundPort: U16
-	stopped: ^atomic.Bool
-	activeConns: ^atomic.I64
-	nextClientId: ^atomic.I64
+	pub waiters: engine.WaiterHub
+	pub repl: replication.ReplicationManager
+	pub obs: transport.RedisObservability
+	internal config: ServerConfig
+	internal rdbPath: String
+	internal listener: ?net.TcpListener
+	internal boundPort: U16
+	internal tlsListener: ?net.TcpListener
+	internal tlsServerCfg: ?tls.TlsServerConfig
+	internal tlsBoundPort: U16
+	internal stopped: ^atomic.Bool
+	internal activeConns: ^atomic.I64
+	internal nextClientId: ^atomic.I64
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 def RedisServer {
-	pub fun Bind(cfg: ServerConfig) -> RedisServer ! RedisErr {
+	pub fun Bind(cfg: ServerConfig) -> RedisServer ! protocol.RedisErr {
 		if cfg.listenAddr.Len() == 0 && !cfg.tls.IsEnabled() {
-			return .Err(RedisErr.New("ERR", "at least one of listenAddr or tls.listenAddr must be configured"))
+			return .Err(protocol.RedisErr.New("ERR", "at least one of listenAddr or tls.listenAddr must be configured"))
 		}
 
 		var validatedTlsCfg: ?tls.TlsServerConfig = .None
@@ -165,7 +169,7 @@ def RedisServer {
 			validatedTlsCfg = .Some(tc)
 		}
 
-		let store = RedisStore.New(StoreConfig{ maxKeys: cfg.maxKeys; maxMemoryBytes: cfg.maxMemoryBytes })
+		let store = engine.RedisStore.New(engine.StoreConfig{ maxKeys: cfg.maxKeys; maxMemoryBytes: cfg.maxMemoryBytes })
 		var rdbPath = ""
 		var aofPath = ""
 		if cfg.dataDir.Len() > 0 {
@@ -173,11 +177,11 @@ def RedisServer {
 			rdbPath = cfg.dataDir + "/dump.linrdb"
 			aofPath = cfg.dataDir + "/appendonly.aof"
 		}
-		let aof = AofManager.New(aofPath, cfg.enableAof && aofPath.Len() > 0)
-		let nowMs = NowMillis()
+		let aof = engine.AofManager.New(aofPath, cfg.enableAof && aofPath.Len() > 0)
+		let nowMs = engine.NowMillis()
 		// Load RDB snapshot first if present, then replay any newer AOF entries (truncating torn tail).
 		if rdbPath.Len() > 0 && fs.Exists(rdbPath) {
-			_ = try LoadRdbFile(store, rdbPath, nowMs)
+			_ = try engine.LoadRdbFile(store, rdbPath, nowMs)
 		}
 		if cfg.enableAof && aofPath.Len() > 0 && fs.Exists(aofPath) {
 			_ = try aof.ReplayAndTruncate(store, nowMs)
@@ -188,11 +192,11 @@ def RedisServer {
 		if cfg.listenAddr.Len() > 0 {
 			let addr = match net.SocketAddr.Parse(cfg.listenAddr) {
 				.Some(a) => a
-				.None => return .Err(RedisErr.New("ERR", "invalid listenAddr: " + cfg.listenAddr))
+				.None => return .Err(protocol.RedisErr.New("ERR", "invalid listenAddr: " + cfg.listenAddr))
 			}
 			let ln = match net.TcpListener.Listen(addr) {
 				.Ok(l) => l
-				.Err(e) => return .Err(RedisErr.New("ERR", "tcp listen failed: " + e.ToString()))
+				.Err(e) => return .Err(protocol.RedisErr.New("ERR", "tcp listen failed: " + e.ToString()))
 			}
 			plainPort = ln.Port()
 			plainLn = .Some(ln)
@@ -208,7 +212,7 @@ def RedisServer {
 						var p = pl
 						p.Close()
 					}
-					return .Err(RedisErr.New("ERR", "invalid tls.listenAddr: " + cfg.tls.listenAddr))
+					return .Err(protocol.RedisErr.New("ERR", "invalid tls.listenAddr: " + cfg.tls.listenAddr))
 				}
 			}
 			let ln = match net.TcpListener.Listen(tAddr) {
@@ -218,7 +222,7 @@ def RedisServer {
 						var p = pl
 						p.Close()
 					}
-					return .Err(RedisErr.New("ERR", "tls tcp listen failed: " + e.ToString()))
+					return .Err(protocol.RedisErr.New("ERR", "tls tcp listen failed: " + e.ToString()))
 				}
 			}
 			tlsPort = ln.Port()
@@ -227,12 +231,12 @@ def RedisServer {
 
 		.Ok(RedisServer{
 			store: store
-			hub: PubSubHub.New()
+			hub: engine.PubSubHub.New()
 			aof: aof
 			authLimiter: AuthRateLimiter.New()
-			waiters: WaiterHub.New()
-			repl: ReplicationManager.New()
-			obs: RedisObservability.Disabled()
+			waiters: engine.WaiterHub.New()
+			repl: replication.ReplicationManager.New()
+			obs: transport.RedisObservability.Disabled()
 			config: cfg
 			rdbPath: rdbPath
 			listener: plainLn
@@ -248,7 +252,7 @@ def RedisServer {
 
 	pub fun WithTracerProvider(self, provider: otel.TracerProvider) -> RedisServer {
 		var next = self
-		next.obs = RedisObservability.FromProvider(provider)
+		next.obs = transport.RedisObservability.FromProvider(provider)
 		next
 	}
 
@@ -275,7 +279,7 @@ def RedisServer {
 				if (*stopPtr).Load() {
 					break
 				}
-				_ = st.SweepExpired(NowMillis(), 64)
+				_ = st.SweepExpired(engine.NowMillis(), 64)
 			}
 		}
 
@@ -321,7 +325,7 @@ def RedisServer {
 							_ = (*self.activeConns).FetchSub(1)
 							var s = stream
 							let err = "-ERR max number of clients reached\r\n".Bytes()
-							_ = WriteAllRedis(var s, err)
+							_ = transport.WriteAllRedis(var s, err)
 							s.Close()
 							continue
 						}
@@ -424,24 +428,6 @@ fun RunTlsAcceptLoop(srv: RedisServer, ln: net.TcpListener, tcfg: tls.TlsServerC
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun WriteAllRedis(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
-	var pos: I64 = 0
-	let n = data.Len()
-	for pos < n {
-		match stream.Write(data[pos..n]) {
-			.Ok(w) => {
-				if w <= 0 {
-					return false
-				}
-				pos += w
-			}
-			.Err(_) => return false
-		}
-	}
-	true
-}
-
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun CompactRxBuf(buf: List[U8], pos: I64) -> I64 {
 	if pos == 0 {
 		return 0
@@ -463,7 +449,7 @@ fun CompactRxBuf(buf: List[U8], pos: I64) -> I64 {
 
 /// Normalizes an `XADD key ... * f v ...` command with its concrete generated Stream ID
 /// so AOF persistence and replication followers apply identical entry IDs.
-fun NormalizeCommittedCommand(args: List[String], reply: RespValue) -> List[String] {
+fun NormalizeCommittedCommand(args: List[String], reply: protocol.RespValue) -> List[String] {
 	if args.Len() < 5 {
 		return args
 	}
@@ -510,8 +496,8 @@ fun NotifyWaitersAfterWrite(srv: RedisServer, args: List[String]) {
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun FlushBatchesAndTx(
 	srv: RedisServer,
-	var conn: RedisConn,
-	writeLock: StoreLock,
+	var conn: transport.RedisConn,
+	writeLock: engine.StoreLock,
 	aofBatch: List[List[String]],
 	replWireBuf: List[U8],
 	txBuf: List[U8],
@@ -537,7 +523,7 @@ fun FlushBatchesAndTx(
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
+fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I64) {
 	var conn = conn0
 	defer conn.Close()
 	conn.ConfigureTimeouts(60000, 30000)
@@ -548,9 +534,9 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 	var proto: I64 = 2
 	var clientName = ""
 	var replicaListenPort: I64 = 0
-	var tx = TxSession.New()
-	var subOpt: ?^SubHandle = .None
-	let writeLock = StoreLock.New()
+	var tx = engine.TxSession.New()
+	var subOpt: ?^engine.SubHandle = .None
+	let writeLock = engine.StoreLock.New()
 
 	defer {
 		if let .Some(sh) = subOpt {
@@ -580,10 +566,10 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 		let aofBatch: List[List[String]] = []
 		var shouldClose = false
 		var parsedAny = false
-		let nowMs = NowMillis()
+		let nowMs = engine.NowMillis()
 
 		for rxPos < rxBuf.Len() {
-			match ParseCommandFrameInto(rxBuf.AsSlice(), rxPos, cmdArgs) {
+			match protocol.ParseCommandFrameInto(rxBuf.AsSlice(), rxPos, cmdArgs) {
 				.Ok(.Some(consumed)) => {
 					parsedAny = true
 					rxPos += consumed
@@ -596,7 +582,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 							(verb0 == "GET" || verb0 == "SET" || verb0 == "HGET" ||
 							verb0 == "HSET" || verb0 == "INCR" || verb0 == "DEL") {
 						if verb0 != "GET" && verb0 != "HGET" && srv.repl.IsReadOnlyReplica() {
-							EncodeRespInto(
+							protocol.EncodeRespInto(
 								txBuf,
 								.Error("READONLY You can't write against a read only replica."),
 								proto,
@@ -615,12 +601,12 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 								aofBatch.Push(cp)
 							}
 							if srv.repl.IsBacklogActive() {
-								EncodeCommandInto(replWireBuf, cmdArgs)
+								protocol.EncodeCommandInto(replWireBuf, cmdArgs)
 							} else if srv.repl.IsMasterFast() {
 								srv.repl.AddMasterOffsetFast(consumed)
 							}
 						}
-						EncodeRespInto(txBuf, execRes.0, proto)
+						protocol.EncodeRespInto(txBuf, execRes.0, proto)
 						continue
 					}
 					let args = List[String].WithCapacity(cmdArgs.Len())
@@ -632,7 +618,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 					let cmd = args[0].ToAsciiUpper()
 
 					if cmd == "QUIT" {
-						EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						shouldClose = true
 						break
 					}
@@ -640,12 +626,16 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 					// AUTH command (constant-time + per-IP failure rate limit).
 					if cmd == "AUTH" {
 						if !needsAuth {
-							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 							continue
 						}
 						if srv.authLimiter.IsBlocked(peerIp, nowMs) {
 							srv.store.Metrics().authFailuresTotal.Inc()
-							EncodeRespInto(txBuf, .Error("ERR too many authentication failures, retry later"), proto)
+							protocol.EncodeRespInto(
+								txBuf,
+								.Error("ERR too many authentication failures, retry later"),
+								proto,
+							)
 							continue
 						}
 						let pass = if args.Len() == 2 {
@@ -653,17 +643,21 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 						} else if args.Len() == 3 {
 							args[2]
 						} else {
-							EncodeRespInto(txBuf, .Error("ERR wrong number of arguments for 'auth' command"), proto)
+							protocol.EncodeRespInto(
+								txBuf,
+								.Error("ERR wrong number of arguments for 'auth' command"),
+								proto,
+							)
 							continue
 						}
 						if VerifyAuthPassword(pass, srv.config.requirePass) {
 							authed = true
 							srv.authLimiter.ResetIp(peerIp)
-							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						} else {
 							srv.authLimiter.RecordFailure(peerIp, nowMs)
 							srv.store.Metrics().authFailuresTotal.Inc()
-							EncodeRespInto(txBuf, .Error("WRONGPASS invalid username-password pair"), proto)
+							protocol.EncodeRespInto(txBuf, .Error("WRONGPASS invalid username-password pair"), proto)
 						}
 						continue
 					}
@@ -710,32 +704,32 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 							}
 						}
 						if !helloOk {
-							EncodeRespInto(txBuf, .Error(helloErr), proto)
+							protocol.EncodeRespInto(txBuf, .Error(helloErr), proto)
 							continue
 						}
 						if !authed {
-							EncodeRespInto(txBuf, .Error("NOAUTH Authentication required."), proto)
+							protocol.EncodeRespInto(txBuf, .Error("NOAUTH Authentication required."), proto)
 							continue
 						}
 						proto = nextProto
 						if let .Some(sh) = subOpt {
 							(*sh).proto = proto
 						}
-						let helloMap: List[RespMapPair] = [
-							RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
-							RespMapPair{ key: .Bulk("version"); val: .Bulk("0.2.0") },
-							RespMapPair{ key: .Bulk("proto"); val: .Int(proto) },
-							RespMapPair{ key: .Bulk("id"); val: .Int(clientId) },
-							RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
-							RespMapPair{ key: .Bulk("role"); val: .Bulk(srv.repl.Role()) },
+						let helloMap: List[protocol.RespMapPair] = [
+							protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
+							protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.2.0") },
+							protocol.RespMapPair{ key: .Bulk("proto"); val: .Int(proto) },
+							protocol.RespMapPair{ key: .Bulk("id"); val: .Int(clientId) },
+							protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
+							protocol.RespMapPair{ key: .Bulk("role"); val: .Bulk(srv.repl.Role()) },
 						]
-						EncodeRespInto(txBuf, .Map(helloMap), proto)
+						protocol.EncodeRespInto(txBuf, .Map(helloMap), proto)
 						continue
 					}
 
 					// Require AUTH for all other commands when `requirePass` is configured.
 					if !authed {
-						EncodeRespInto(txBuf, .Error("NOAUTH Authentication required."), proto)
+						protocol.EncodeRespInto(txBuf, .Error("NOAUTH Authentication required."), proto)
 						continue
 					}
 
@@ -744,9 +738,9 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 						let sub = args[1].ToAsciiUpper()
 						if sub == "SETNAME" && args.Len() == 3 {
 							clientName = args[2]
-							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						} else if sub == "GETNAME" {
-							EncodeRespInto(
+							protocol.EncodeRespInto(
 								txBuf,
 								if clientName.Len() == 0 {
 									.Null
@@ -756,16 +750,16 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 								proto,
 							)
 						} else if sub == "ID" {
-							EncodeRespInto(txBuf, .Int(clientId), proto)
+							protocol.EncodeRespInto(txBuf, .Int(clientId), proto)
 						} else {
-							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						}
 						continue
 					}
 
 					// Prometheus METRICS command (refreshes replication, stream, and waiter gauges).
 					if cmd == "METRICS" {
-						EncodeRespInto(txBuf, .Bulk(srv.RenderAllMetrics()), proto)
+						protocol.EncodeRespInto(txBuf, .Bulk(srv.RenderAllMetrics()), proto)
 						continue
 					}
 
@@ -777,7 +771,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 							""
 						}
 						if section == "replication" {
-							EncodeRespInto(txBuf, .Bulk(srv.repl.RenderInfoSection()), proto)
+							protocol.EncodeRespInto(txBuf, .Bulk(srv.repl.RenderInfoSection()), proto)
 						} else {
 							let base = match srv.store.Execute(["INFO"], nowMs).0 {
 								.Bulk(s) => s
@@ -787,14 +781,14 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 								(*srv.activeConns).Load().ToString() + "\r\nblocked_clients:" +
 								srv.waiters.BlockedCount().ToString() + "\r\n" +
 								srv.repl.RenderInfoSection()
-							EncodeRespInto(txBuf, .Bulk(full), proto)
+							protocol.EncodeRespInto(txBuf, .Bulk(full), proto)
 						}
 						continue
 					}
 
 					// ROLE command (Master / Slave status & offset)
 					if cmd == "ROLE" {
-						EncodeRespInto(txBuf, srv.repl.BuildRoleResp(), proto)
+						protocol.EncodeRespInto(txBuf, srv.repl.BuildRoleResp(), proto)
 						continue
 					}
 
@@ -808,14 +802,14 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 						if args.Len() >= 2 && args[1].ToAsciiUpper() == "ACK" {
 							continue
 						}
-						EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						continue
 					}
 
 					// REPLICAOF / SLAVEOF <host> <port> | NO ONE
 					if cmd == "REPLICAOF" || cmd == "SLAVEOF" {
 						if args.Len() != 3 {
-							EncodeRespInto(
+							protocol.EncodeRespInto(
 								txBuf,
 								.Error("ERR wrong number of arguments for 'replicaof' command"),
 								proto,
@@ -825,18 +819,22 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 						if args[1].ToAsciiUpper() == "NO" && args[2].ToAsciiUpper() == "ONE" {
 							srv.repl.PromoteToMaster()
 							srv.obs.RecordSpan("redis.replication.failover", "action", "promote_master", true)
-							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 							continue
 						}
 						let rPort = match I64.Parse(args[2]) {
 							.Some(p) => if p >= 1 && p <= 65535 {
 								p
 							} else {
-								EncodeRespInto(txBuf, .Error("ERR invalid master port"), proto)
+								protocol.EncodeRespInto(txBuf, .Error("ERR invalid master port"), proto)
 								continue
 							}
 							.None => {
-								EncodeRespInto(txBuf, .Error("ERR value is not an integer or out of range"), proto)
+								protocol.EncodeRespInto(
+									txBuf,
+									.Error("ERR value is not an integer or out of range"),
+									proto,
+								)
 								continue
 							}
 						}
@@ -844,20 +842,24 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 						let rSrv = srv
 						let rHost = args[1]
 						_ = spawn { RunReplicaSyncLoop(rSrv, rHost, rPort, sf) }
-						EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						continue
 					}
 
 					// PSYNC <replid> <offset> (takes over connection as master->replica replication stream)
 					if cmd == "PSYNC" {
 						if args.Len() != 3 {
-							EncodeRespInto(txBuf, .Error("ERR wrong number of arguments for 'psync' command"), proto)
+							protocol.EncodeRespInto(
+								txBuf,
+								.Error("ERR wrong number of arguments for 'psync' command"),
+								proto,
+							)
 							continue
 						}
 						let reqOff = match I64.Parse(args[2]) {
 							.Some(v) => v
 							.None => {
-								EncodeRespInto(txBuf, .Error("ERR invalid psync offset"), proto)
+								protocol.EncodeRespInto(txBuf, .Error("ERR invalid psync offset"), proto)
 								continue
 							}
 						}
@@ -871,19 +873,23 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 					// Persistence commands: SAVE / BGSAVE / BGREWRITEAOF / REWRITEAOF
 					if cmd == "SAVE" || cmd == "BGSAVE" {
 						if srv.rdbPath.Len() == 0 {
-							EncodeRespInto(txBuf, .Error("ERR persistence data directory not configured"), proto)
+							protocol.EncodeRespInto(
+								txBuf,
+								.Error("ERR persistence data directory not configured"),
+								proto,
+							)
 						} else {
-							match SaveRdbFile(srv.store, srv.rdbPath, nowMs) {
-								.Ok(_) => EncodeRespInto(txBuf, .SimpleString("OK"), proto)
-								.Err(e) => EncodeRespInto(txBuf, .Error(e.ToString()), proto)
+							match engine.SaveRdbFile(srv.store, srv.rdbPath, nowMs) {
+								.Ok(_) => protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+								.Err(e) => protocol.EncodeRespInto(txBuf, .Error(e.ToString()), proto)
 							}
 						}
 						continue
 					}
 					if cmd == "REWRITEAOF" || cmd == "BGREWRITEAOF" {
 						match srv.aof.Rewrite(srv.store, nowMs) {
-							.Ok(_) => EncodeRespInto(txBuf, .SimpleString("OK"), proto)
-							.Err(e) => EncodeRespInto(txBuf, .Error(e.ToString()), proto)
+							.Ok(_) => protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							.Err(e) => protocol.EncodeRespInto(txBuf, .Error(e.ToString()), proto)
 						}
 						continue
 					}
@@ -891,10 +897,14 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 					// PUB/SUB commands!
 					if cmd == "PUBLISH" {
 						if args.Len() != 3 {
-							EncodeRespInto(txBuf, .Error("ERR wrong number of arguments for 'publish' command"), proto)
+							protocol.EncodeRespInto(
+								txBuf,
+								.Error("ERR wrong number of arguments for 'publish' command"),
+								proto,
+							)
 						} else {
 							let n = srv.hub.Publish(args[1], args[2])
-							EncodeRespInto(txBuf, .Int(n), proto)
+							protocol.EncodeRespInto(txBuf, .Int(n), proto)
 						}
 						continue
 					}
@@ -940,7 +950,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 								srv.hub.PUnsubscribe(sh, ch)
 							}
 							let kind = cmd.ToAsciiLower()
-							EncodeRespInto(txBuf, .Push([.Bulk(kind), .Bulk(ch), .Int(cnt)]), proto)
+							protocol.EncodeRespInto(txBuf, .Push([.Bulk(kind), .Bulk(ch), .Int(cnt)]), proto)
 							si += 1
 						}
 						continue
@@ -949,9 +959,13 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 					// Optimistic Transactions: WATCH / UNWATCH / MULTI / EXEC / DISCARD
 					if cmd == "WATCH" {
 						if tx.inMulti {
-							EncodeRespInto(txBuf, .Error("ERR WATCH inside MULTI is not allowed"), proto)
+							protocol.EncodeRespInto(txBuf, .Error("ERR WATCH inside MULTI is not allowed"), proto)
 						} else if args.Len() < 2 {
-							EncodeRespInto(txBuf, .Error("ERR wrong number of arguments for 'watch' command"), proto)
+							protocol.EncodeRespInto(
+								txBuf,
+								.Error("ERR wrong number of arguments for 'watch' command"),
+								proto,
+							)
 						} else {
 							let keys: List[String] = []
 							var wi: I64 = 1
@@ -960,44 +974,44 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 								wi += 1
 							}
 							tx.Watch(srv.store, keys)
-							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						}
 						continue
 					}
 					if cmd == "UNWATCH" {
 						tx.Unwatch()
-						EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+						protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						continue
 					}
 					if cmd == "MULTI" {
 						if tx.inMulti {
-							EncodeRespInto(txBuf, .Error("ERR MULTI calls can not be nested"), proto)
+							protocol.EncodeRespInto(txBuf, .Error("ERR MULTI calls can not be nested"), proto)
 						} else {
 							tx.inMulti = true
 							tx.queue = []
-							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						}
 						continue
 					}
 					if cmd == "DISCARD" {
 						if !tx.inMulti {
-							EncodeRespInto(txBuf, .Error("ERR DISCARD without MULTI"), proto)
+							protocol.EncodeRespInto(txBuf, .Error("ERR DISCARD without MULTI"), proto)
 						} else {
 							tx.Reset()
-							EncodeRespInto(txBuf, .SimpleString("OK"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), proto)
 						}
 						continue
 					}
 					if cmd == "EXEC" {
 						if !tx.inMulti {
-							EncodeRespInto(txBuf, .Error("ERR EXEC without MULTI"), proto)
+							protocol.EncodeRespInto(txBuf, .Error("ERR EXEC without MULTI"), proto)
 						} else {
 							if srv.repl.IsReadOnlyReplica() {
 								var hasMut = false
 								var qi: I64 = 0
 								for qi < tx.queue.Len() {
 									if tx.queue[qi].Len() > 0 &&
-											IsMutatingRedisCommand(tx.queue[qi][0].ToAsciiUpper()) {
+											engine.IsMutatingRedisCommand(tx.queue[qi][0].ToAsciiUpper()) {
 										hasMut = true
 										break
 									}
@@ -1005,7 +1019,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 								}
 								if hasMut {
 									tx.Reset()
-									EncodeRespInto(
+									protocol.EncodeRespInto(
 										txBuf,
 										.Error("READONLY You can't write against a read only replica."),
 										proto,
@@ -1022,21 +1036,25 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 									aofBatch.Push(wc)
 								}
 								if srv.repl.IsMasterFast() {
-									EncodeCommandInto(replWireBuf, wc)
+									protocol.EncodeCommandInto(replWireBuf, wc)
 								}
 								NotifyWaitersAfterWrite(srv, wc)
 								ai += 1
 							}
-							EncodeRespInto(txBuf, res.0, proto)
+							protocol.EncodeRespInto(txBuf, res.0, proto)
 						}
 						continue
 					}
 					if tx.inMulti {
-						if tx.queue.Len() >= MAX_TX_QUEUE {
-							EncodeRespInto(txBuf, .Error("ERR transaction queue exceeded MAX_TX_QUEUE (4096)"), proto)
+						if tx.queue.Len() >= engine.MAX_TX_QUEUE {
+							protocol.EncodeRespInto(
+								txBuf,
+								.Error("ERR transaction queue exceeded MAX_TX_QUEUE (4096)"),
+								proto,
+							)
 						} else {
 							tx.queue.Push(args)
-							EncodeRespInto(txBuf, .SimpleString("QUEUED"), proto)
+							protocol.EncodeRespInto(txBuf, .SimpleString("QUEUED"), proto)
 						}
 						continue
 					}
@@ -1044,7 +1062,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 					// Blocking list pop commands: BLPOP / BRPOP key [key ...] timeout_seconds
 					if cmd == "BLPOP" || cmd == "BRPOP" {
 						if args.Len() < 3 {
-							EncodeRespInto(
+							protocol.EncodeRespInto(
 								txBuf,
 								.Error("ERR wrong number of arguments for '" + cmd + "' command"),
 								proto,
@@ -1052,7 +1070,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 							continue
 						}
 						if srv.repl.IsReadOnlyReplica() {
-							EncodeRespInto(
+							protocol.EncodeRespInto(
 								txBuf,
 								.Error("READONLY You can't write against a read only replica."),
 								proto,
@@ -1063,11 +1081,15 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 							.Some(f) => if f >= 0.0 && f <= 86400.0 {
 								f
 							} else {
-								EncodeRespInto(txBuf, .Error("ERR timeout is out of range"), proto)
+								protocol.EncodeRespInto(txBuf, .Error("ERR timeout is out of range"), proto)
 								continue
 							}
 							.None => {
-								EncodeRespInto(txBuf, .Error("ERR timeout is not a float or out of range"), proto)
+								protocol.EncodeRespInto(
+									txBuf,
+									.Error("ERR timeout is not a float or out of range"),
+									proto,
+								)
 								continue
 							}
 						}
@@ -1092,19 +1114,19 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 								aofBatch.Push(logCmd)
 							}
 							if srv.repl.IsMasterFast() {
-								EncodeCommandInto(replWireBuf, logCmd)
+								protocol.EncodeCommandInto(replWireBuf, logCmd)
 							}
 						}
-						EncodeRespInto(txBuf, popRes.0, proto)
+						protocol.EncodeRespInto(txBuf, popRes.0, proto)
 						continue
 					}
 
 					// Blocking XREAD [COUNT n] BLOCK <ms> STREAMS ...
 					if cmd == "XREAD" {
-						let parsed = match ParseXReadArgs(args) {
+						let parsed = match engine.ParseXReadArgs(args) {
 							.Ok(p) => p
 							.Err(e) => {
-								EncodeRespInto(txBuf, .Error(e.ToString()), proto)
+								protocol.EncodeRespInto(txBuf, .Error(e.ToString()), proto)
 								continue
 							}
 						}
@@ -1113,14 +1135,18 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 								return
 							}
 							let xResp = HandleBlockingXRead(srv, parsed)
-							EncodeRespInto(txBuf, xResp, proto)
+							protocol.EncodeRespInto(txBuf, xResp, proto)
 							continue
 						}
 					}
 
 					// Enforce READONLY replica guard on all mutating commands.
-					if IsMutatingRedisCommand(cmd) && srv.repl.IsReadOnlyReplica() {
-						EncodeRespInto(txBuf, .Error("READONLY You can't write against a read only replica."), proto)
+					if engine.IsMutatingRedisCommand(cmd) && srv.repl.IsReadOnlyReplica() {
+						protocol.EncodeRespInto(
+							txBuf,
+							.Error("READONLY You can't write against a read only replica."),
+							proto,
+						)
 						continue
 					}
 
@@ -1132,18 +1158,18 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 							aofBatch.Push(committed)
 						}
 						if srv.repl.IsMasterFast() {
-							EncodeCommandInto(replWireBuf, committed)
+							protocol.EncodeCommandInto(replWireBuf, committed)
 						}
 						NotifyWaitersAfterWrite(srv, committed)
 					}
 					srv.obs.RecordSpan("redis.command", "db.operation", cmd, true)
-					EncodeRespInto(txBuf, execRes.0, proto)
+					protocol.EncodeRespInto(txBuf, execRes.0, proto)
 				}
 				.Ok(.None) => {
 					break
 				}
 				.Err(e) => {
-					EncodeRespInto(txBuf, .Error(e.ToString()), proto)
+					protocol.EncodeRespInto(txBuf, .Error(e.ToString()), proto)
 					shouldClose = true
 					break
 				}
@@ -1158,7 +1184,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: RedisConn, clientId: I64) {
 			return
 		}
 		if !parsedAny {
-			if rxBuf.Len() - rxPos >= MAX_PIPELINE_BUF {
+			if rxBuf.Len() - rxPos >= protocol.MAX_PIPELINE_BUF {
 				let err = "-ERR Protocol error: pipeline buffer limit exceeded (32MiB)\r\n".Bytes()
 				writeLock.Lock()
 				_ = conn.WriteAll(err)
@@ -1185,14 +1211,14 @@ fun HandleBlockingListPop(
 	keys: List[String],
 	fromLeft: Bool,
 	timeoutMs: I64,
-) -> struct(RespValue, ?String) {
+) -> struct(protocol.RespValue, ?String) {
 	// Fast non-blocking check first!
-	match srv.store.TryPopListKeys(keys, fromLeft, NowMillis()) {
+	match srv.store.TryPopListKeys(keys, fromLeft, engine.NowMillis()) {
 		.Ok(.Some(pair)) => return .(.Array([.Bulk(pair.0), .Bulk(pair.1)]), .Some(pair.0))
 		.Err(e) => return .(.Error(e.ToString()), .None)
 		.Ok(.None) => {}
 	}
-	let startMs = NowMillis()
+	let startMs = engine.NowMillis()
 	let reg = srv.waiters.RegisterList(keys)
 	srv.store.Metrics().blockedClientsGauge.Set(srv.waiters.BlockedCount() as F64)
 	defer {
@@ -1200,7 +1226,7 @@ fun HandleBlockingListPop(
 		srv.store.Metrics().blockedClientsGauge.Set(srv.waiters.BlockedCount() as F64)
 	}
 	for true {
-		match srv.store.TryPopListKeys(keys, fromLeft, NowMillis()) {
+		match srv.store.TryPopListKeys(keys, fromLeft, engine.NowMillis()) {
 			.Ok(.Some(pair)) => {
 				srv.obs.RecordSpan(
 					"redis.blocking.wait",
@@ -1216,27 +1242,27 @@ fun HandleBlockingListPop(
 		if (*srv.stopped).Load() {
 			return .(.Null, .None)
 		}
-		if timeoutMs > 0 && NowMillis() - startMs >= timeoutMs {
+		if timeoutMs > 0 && engine.NowMillis() - startMs >= timeoutMs {
 			return .(.Null, .None)
 		}
-		_ = WaitOnNotifyChannel(reg.1, timeoutMs, startMs, srv.stopped)
+		_ = engine.WaitOnNotifyChannel(reg.1, timeoutMs, startMs, srv.stopped)
 	}
 	.(.Null, .None)
 }
 
 /// Executes `XREAD [COUNT n] BLOCK <ms> STREAMS ...` resolving `$` once before waiting.
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun HandleBlockingXRead(srv: RedisServer, parsed: ParsedXRead) -> RespValue {
-	let afterIds = match srv.store.ResolveStreamIds(parsed.keys, parsed.rawIds, NowMillis()) {
+fun HandleBlockingXRead(srv: RedisServer, parsed: engine.ParsedXRead) -> protocol.RespValue {
+	let afterIds = match srv.store.ResolveStreamIds(parsed.keys, parsed.rawIds, engine.NowMillis()) {
 		.Ok(ids) => ids
 		.Err(e) => return .Error(e.ToString())
 	}
-	match srv.store.TryReadStreams(parsed.keys, afterIds, parsed.count, NowMillis()) {
+	match srv.store.TryReadStreams(parsed.keys, afterIds, parsed.count, engine.NowMillis()) {
 		.Ok(.Some(resp)) => return resp
 		.Err(e) => return .Error(e.ToString())
 		.Ok(.None) => {}
 	}
-	let startMs = NowMillis()
+	let startMs = engine.NowMillis()
 	let reg = srv.waiters.RegisterStream(parsed.keys)
 	srv.store.Metrics().blockedClientsGauge.Set(srv.waiters.BlockedCount() as F64)
 	defer {
@@ -1244,7 +1270,7 @@ fun HandleBlockingXRead(srv: RedisServer, parsed: ParsedXRead) -> RespValue {
 		srv.store.Metrics().blockedClientsGauge.Set(srv.waiters.BlockedCount() as F64)
 	}
 	for true {
-		match srv.store.TryReadStreams(parsed.keys, afterIds, parsed.count, NowMillis()) {
+		match srv.store.TryReadStreams(parsed.keys, afterIds, parsed.count, engine.NowMillis()) {
 			.Ok(.Some(resp)) => {
 				srv.obs.RecordSpan("redis.blocking.wait", "db.operation", "XREAD", true)
 				return resp
@@ -1255,10 +1281,10 @@ fun HandleBlockingXRead(srv: RedisServer, parsed: ParsedXRead) -> RespValue {
 		if (*srv.stopped).Load() {
 			return .Null
 		}
-		if parsed.blockMs > 0 && NowMillis() - startMs >= parsed.blockMs {
+		if parsed.blockMs > 0 && engine.NowMillis() - startMs >= parsed.blockMs {
 			return .Null
 		}
-		_ = WaitOnNotifyChannel(reg.1, parsed.blockMs, startMs, srv.stopped)
+		_ = engine.WaitOnNotifyChannel(reg.1, parsed.blockMs, startMs, srv.stopped)
 	}
 	.Null
 }
@@ -1268,7 +1294,7 @@ fun HandleBlockingXRead(srv: RedisServer, parsed: ParsedXRead) -> RespValue {
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun HandlePsyncReplicaStream(
 	srv: RedisServer,
-	var conn: RedisConn,
+	var conn: transport.RedisConn,
 	reqReplId: String,
 	reqOffset: I64,
 	peerIp: String,
@@ -1292,7 +1318,7 @@ fun HandlePsyncReplicaStream(
 		}
 		srv.obs.RecordSpan("redis.replication.psync", "mode", "continue", true)
 	} else {
-		let rdb = EncodeRdbBytes(srv.store, NowMillis())
+		let rdb = engine.EncodeRdbBytes(srv.store, engine.NowMillis())
 		let hdr = "+FULLRESYNC " + replId + " " + curOff.ToString() + "\r\n$" + rdb.Len().ToString() + "\r\n"
 		if !conn.WriteAll(hdr.Bytes()) {
 			return
@@ -1322,7 +1348,7 @@ fun HandlePsyncReplicaStream(
 						return
 					}
 					for pos < buf.Len() {
-						match ParseCommandFrameInto(buf.AsSlice(), pos, ackArgs) {
+						match protocol.ParseCommandFrameInto(buf.AsSlice(), pos, ackArgs) {
 							.Ok(.Some(consumed)) => {
 								pos += consumed
 								if ackArgs.Len() >= 3 &&
@@ -1376,13 +1402,13 @@ fun ReadLineFromBuf(
 	srvStopped: ^atomic.Bool,
 ) -> ?String {
 	for !(*stopFlag).Load() && !(*srvStopped).Load() {
-		let crlf = FindCrlf(buf.AsSlice(), pos)
+		let crlf = protocol.FindCrlf(buf.AsSlice(), pos)
 		if crlf >= 0 {
 			let line = String.FromBytes(buf.AsSlice()[pos..crlf])
 			pos = crlf + 2
 			return .Some(line)
 		}
-		if buf.Len() - pos > MAX_INLINE_LINE {
+		if buf.Len() - pos > protocol.MAX_INLINE_LINE {
 			return .None
 		}
 		match sock.Read(buf, 65536) {
@@ -1410,7 +1436,7 @@ fun ReadExactFromBuf(
 	stopFlag: ^atomic.Bool,
 	srvStopped: ^atomic.Bool,
 ) -> ?List[U8] {
-	if need < 0 || need > MAX_RDB_RAW_BYTES {
+	if need < 0 || need > engine.MAX_RDB_RAW_BYTES {
 		return .None
 	}
 	for buf.Len() - pos < need {
@@ -1437,8 +1463,8 @@ fun ReadExactFromBuf(
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun SendReplConfAck(var sock: net.TcpStream, offset: I64) -> Bool {
 	let wire = List[U8].WithCapacity(48)
-	EncodeCommandInto(wire, ["REPLCONF", "ACK", offset.ToString()])
-	WriteAllRedis(var sock, wire.AsSlice())
+	protocol.EncodeCommandInto(wire, ["REPLCONF", "ACK", offset.ToString()])
+	transport.WriteAllRedis(var sock, wire.AsSlice())
 }
 
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
@@ -1474,8 +1500,8 @@ fun RunReplicaSyncLoop(srv: RedisServer, host: String, port: I64, stopFlag: ^ato
 		// 1. Optional master AUTH
 		if srv.config.masterAuth.Len() > 0 {
 			let authWire = List[U8].WithCapacity(64)
-			EncodeCommandInto(authWire, ["AUTH", srv.config.masterAuth])
-			if !WriteAllRedis(var sock, authWire.AsSlice()) {
+			protocol.EncodeCommandInto(authWire, ["AUTH", srv.config.masterAuth])
+			if !transport.WriteAllRedis(var sock, authWire.AsSlice()) {
 				hsOk = false
 			} else {
 				match ReadLineFromBuf(var sock, buf, var pos, stopFlag, srv.stopped) {
@@ -1490,8 +1516,8 @@ fun RunReplicaSyncLoop(srv: RedisServer, host: String, port: I64, stopFlag: ^ato
 		// 2. REPLCONF listening-port
 		if hsOk {
 			let rcWire = List[U8].WithCapacity(64)
-			EncodeCommandInto(rcWire, ["REPLCONF", "listening-port", (srv.Port() as I64).ToString()])
-			if !WriteAllRedis(var sock, rcWire.AsSlice()) {
+			protocol.EncodeCommandInto(rcWire, ["REPLCONF", "listening-port", (srv.Port() as I64).ToString()])
+			if !transport.WriteAllRedis(var sock, rcWire.AsSlice()) {
 				hsOk = false
 			} else {
 				match ReadLineFromBuf(var sock, buf, var pos, stopFlag, srv.stopped) {
@@ -1506,8 +1532,8 @@ fun RunReplicaSyncLoop(srv: RedisServer, host: String, port: I64, stopFlag: ^ato
 		// 3. PSYNC <replid> <offset>
 		if hsOk {
 			let psWire = List[U8].WithCapacity(64)
-			EncodeCommandInto(psWire, ["PSYNC", knownReplId, knownOffset.ToString()])
-			if !WriteAllRedis(var sock, psWire.AsSlice()) {
+			protocol.EncodeCommandInto(psWire, ["PSYNC", knownReplId, knownOffset.ToString()])
+			if !transport.WriteAllRedis(var sock, psWire.AsSlice()) {
 				hsOk = false
 			}
 		}
@@ -1533,7 +1559,7 @@ fun RunReplicaSyncLoop(srv: RedisServer, host: String, port: I64, stopFlag: ^ato
 										}
 										match ReadExactFromBuf(var sock, buf, var pos, rdbLen, stopFlag, srv.stopped) {
 											.Some(rdbBytes) => {
-												match DecodeRdbBytes(srv.store, rdbBytes.AsSlice(), NowMillis()) {
+												match engine.DecodeRdbBytes(srv.store, rdbBytes.AsSlice(), engine.NowMillis()) {
 													.Ok(_) => {
 														srv.repl.SetReplicaSyncState("up", knownReplId, knownOffset)
 														_ = SendReplConfAck(var sock, knownOffset)
@@ -1566,11 +1592,11 @@ fun RunReplicaSyncLoop(srv: RedisServer, host: String, port: I64, stopFlag: ^ato
 		// 4. Incremental RESP command replication loop + periodic ACK heartbeats
 		if hsOk {
 			let cmdArgs = List[String].WithCapacity(8)
-			var lastAckMs = NowMillis()
+			var lastAckMs = engine.NowMillis()
 			for !(*stopFlag).Load() && !(*srv.stopped).Load() {
 				var appliedAny = false
 				for pos < buf.Len() {
-					match ParseCommandFrameInto(buf.AsSlice(), pos, cmdArgs) {
+					match protocol.ParseCommandFrameInto(buf.AsSlice(), pos, cmdArgs) {
 						.Ok(.Some(consumed)) => {
 							pos += consumed
 							appliedAny = true
@@ -1581,7 +1607,7 @@ fun RunReplicaSyncLoop(srv: RedisServer, host: String, port: I64, stopFlag: ^ato
 									cp.Push(cmdArgs[ci])
 									ci += 1
 								}
-								let res = srv.store.Execute(cp, NowMillis())
+								let res = srv.store.Execute(cp, engine.NowMillis())
 								if res.1 {
 									if srv.config.enableAof {
 										srv.aof.AppendCommand(cp)
@@ -1602,7 +1628,7 @@ fun RunReplicaSyncLoop(srv: RedisServer, host: String, port: I64, stopFlag: ^ato
 					break
 				}
 				pos = CompactRxBuf(buf, pos)
-				let nowMs = NowMillis()
+				let nowMs = engine.NowMillis()
 				if appliedAny || nowMs - lastAckMs >= 1000 {
 					if !SendReplConfAck(var sock, knownOffset) {
 						break
