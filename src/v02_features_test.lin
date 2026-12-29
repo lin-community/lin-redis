@@ -203,6 +203,43 @@ pub fun TestV02StreamsCorePersistenceAndAdversarialBounds(t: ^testing.Test) {
 		.Int(n) => t.Equal(n, 1, "AOF restored stream XLEN == 1")
 		_ => t.Fail("expected AOF restored XLEN 1")
 	}
+
+	// 4. Live Unix epoch millisecond IDs (>= 1_700_000_000_000) & strict monotonic rollback protection.
+	let liveStore = RedisStore.New(StoreConfig.Default())
+	let liveNow = NowMillis()
+	t.Assert(liveNow >= 1_700_000_000_000, "NowMillis() must return Unix epoch milliseconds >= 1700000000000")
+	let liveRes1 = liveStore.Execute(["XADD", "live_unix", "*", "k", "v1"], liveNow)
+	let liveId1 = match liveRes1.0 {
+		.Bulk(s) => match StreamId.ParseExact(s) {
+			.Some(id) => id
+			.None => {
+				t.Fail("invalid live stream id: " + s)
+				return
+			}
+		}
+		_ => {
+			t.Fail("expected Bulk id from live XADD *")
+			return
+		}
+	}
+	t.Assert(liveId1.ms >= 1_700_000_000_000, "XADD * ms must be real Unix epoch millis >= 1700000000000")
+	// Simulated clock rollback (-5000 ms): must stay strictly monotonic by incrementing seq!
+	let liveRes2 = liveStore.Execute(["XADD", "live_unix", "*", "k", "v2"], liveNow - 5000)
+	let liveId2 = match liveRes2.0 {
+		.Bulk(s) => match StreamId.ParseExact(s) {
+			.Some(id) => id
+			.None => {
+				t.Fail("invalid rollback stream id: " + s)
+				return
+			}
+		}
+		_ => {
+			t.Fail("expected Bulk id from rollback XADD *")
+			return
+		}
+	}
+	t.Equal(liveId2.ms, liveId1.ms, "clock rollback keeps lastId.ms")
+	t.Equal(liveId2.seq, liveId1.seq + 1, "clock rollback increments seq monotonically")
 }
 
 @Test
@@ -512,7 +549,13 @@ pub fun TestV02Tls13MtlsResp3AuthAndObservability(t: ^testing.Test) {
 		_ => t.Fail("GET over TLS 1.3 failed")
 	}
 	match SendTlsCmdAndRead(var tlsStream, ["XADD", "tls_stream", "*", "src", "mtls"]) {
-		.Ok(.Bulk(id)) => t.Assert(id.Contains("-"), "XADD over TLS 1.3")
+		.Ok(.Bulk(id)) => match StreamId.ParseExact(id) {
+			.Some(sid) => t.Assert(
+				sid.ms >= 1_700_000_000_000,
+				"XADD * over TLS 1.3 must use Unix epoch ms >= 1700000000000",
+			)
+			.None => t.Fail("XADD over TLS 1.3 returned invalid stream id: " + id)
+		}
 		_ => t.Fail("XADD over TLS 1.3 failed")
 	}
 

@@ -51,8 +51,10 @@ def StoreLock {
 	pub fun Unlock(self) {}
 }
 
+/// Returns current Unix epoch wall-clock time in milliseconds (matches Redis `XADD *`,
+/// `EXPIREAT`, and `PEXPIREAT` semantics).
 pub fun NowMillis() -> I64 {
-	time.NowNanos() / 1_000_000
+	time.SystemTime.Now().UnixMillis()
 }
 
 // --- Non-Recursive Iterative ReDoS-Proof Glob Matcher (`*`, `?`, `[...]`, `\`) ---
