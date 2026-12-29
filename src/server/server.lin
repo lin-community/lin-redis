@@ -709,12 +709,15 @@ fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I6
 					if cmdArgs.Len() == 0 {
 						continue
 					}
-					// Ultra-fast pipeline path for authenticated non-MULTI GET/SET/HGET/HSET/INCR/DEL!
+					// Ultra-fast pipeline path for authenticated non-MULTI hot commands (zero ToAsciiUpper alloc)!
 					let verb0 = cmdArgs[0]
-					if authed && !tx.inMulti &&
-							(verb0 == "GET" || verb0 == "SET" || verb0 == "HGET" ||
-							verb0 == "HSET" || verb0 == "INCR" || verb0 == "DEL") {
-						if verb0 != "GET" && verb0 != "HGET" && srv.repl.IsReadOnlyReplica() {
+					let hotKind = if authed && !tx.inMulti {
+						IsHotDirectCommand(verb0)
+					} else {
+						0
+					}
+					if hotKind != 0 {
+						if hotKind >= 2 && srv.repl.IsReadOnlyReplica() {
 							protocol.EncodeRespInto(
 								txBuf,
 								.Error("READONLY You can't write against a read only replica."),
@@ -738,6 +741,35 @@ fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I6
 							} else if srv.repl.IsMasterFast() {
 								srv.repl.AddMasterOffsetFast(consumed)
 							}
+							if hotKind == 3 && cmdArgs.Len() >= 2 {
+								srv.waiters.NotifyListKey(cmdArgs[1])
+							}
+						}
+						// Large bulk reply: flush coalesced prefix + bulk payload via WriteVectored (`writev`)!
+						match execRes.0 {
+							.Bulk(s) => if s.Len() >= RESP_VECTORED_BULK_THRESHOLD {
+								txBuf.Push(b'$')
+								protocol.AppendI64Ascii(txBuf, s.Len())
+								protocol.AppendCrlf(txBuf)
+								if aofBatch.Len() > 0 {
+									srv.aof.AppendBatch(aofBatch)
+									aofBatch.Clear()
+								}
+								if replWireBuf.Len() > 0 {
+									srv.repl.PropagateRawSlice(replWireBuf.AsSlice())
+									replWireBuf.Clear()
+								}
+								var segs: Array[Slice[U8], 3] = [txBuf.AsSlice(), s.Bytes(), "\r\n".Bytes()]
+								writeLock.Lock()
+								let ok = conn.WriteVectored(segs.AsSlice())
+								writeLock.Unlock()
+								txBuf.Clear()
+								if !ok {
+									return
+								}
+								continue
+							}
+							_ => {}
 						}
 						protocol.EncodeRespInto(txBuf, execRes.0, proto)
 						continue
@@ -855,7 +887,7 @@ fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I6
 						}
 						let helloMap: List[protocol.RespMapPair] = [
 							protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
-							protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.2") },
+							protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.3") },
 							protocol.RespMapPair{ key: .Bulk("proto"); val: .Int(proto) },
 							protocol.RespMapPair{ key: .Bulk("id"); val: .Int(clientId) },
 							protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },

@@ -240,6 +240,34 @@ def RedisConn {
 		}
 	}
 
+	/// Writes multiple slices sequentially using `TcpStream.WriteVectored` (`writev`) on plain TCP
+	/// or `TlsStream.WriteVectored` / sequential records on TLS 1.3 without concatenating payloads.
+	pub fun WriteVectored(var self, bufs: Slice[Slice[U8]]) -> Bool {
+		match *self {
+			.Plain(s) => {
+				var st = s
+				let ok = WriteAllVectoredRedis(var st, bufs)
+				*self = .Plain(st)
+				ok
+			}
+			.Tls(s) => {
+				var st = s
+				var i: I64 = 0
+				for i < bufs.Len() {
+					if bufs[i].Len() > 0 {
+						if st.WriteIo(bufs[i]).IsErr() {
+							*self = .Tls(st)
+							return false
+						}
+					}
+					i += 1
+				}
+				*self = .Tls(st)
+				true
+			}
+		}
+	}
+
 	pub fun Close(var self) {
 		match *self {
 			.Plain(s) => {
@@ -291,6 +319,55 @@ pub fun WriteAllRedis(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
 					return false
 				}
 				pos += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+/// Writes all slices in `bufs` via `net.TcpStream.WriteVectored` (`writev`), handling partial writes.
+pub fun WriteAllVectoredRedis(var stream: net.TcpStream, bufs: Slice[Slice[U8]]) -> Bool {
+	let nBufs = bufs.Len()
+	if nBufs == 0 {
+		return true
+	}
+	var idx: I64 = 0
+	var off: I64 = 0
+	for idx < nBufs {
+		if bufs[idx].Len() <= off {
+			idx += 1
+			off = 0
+			continue
+		}
+		if off > 0 {
+			// Finish remaining tail of partially written slice, then resume vectored writes cleanly.
+			let cur = bufs[idx]
+			if !WriteAllRedis(var stream, cur[off..cur.Len()]) {
+				return false
+			}
+			idx += 1
+			off = 0
+			continue
+		}
+		let end = if nBufs - idx > 16 { idx + 16 } else { nBufs }
+		match stream.WriteVectored(bufs[idx..end]) {
+			.Ok(sent) => {
+				if sent <= 0 {
+					return false
+				}
+				var rem = sent
+				for idx < end && rem > 0 {
+					let avail = bufs[idx].Len() - off
+					if rem >= avail {
+						rem -= avail
+						idx += 1
+						off = 0
+					} else {
+						off += rem
+						rem = 0
+					}
+				}
 			}
 			.Err(_) => return false
 		}

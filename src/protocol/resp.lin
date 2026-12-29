@@ -1,6 +1,8 @@
 //! Streaming zero-copy RESP2/RESP3 parser, inline command parser, and batched Pipeline encoder
 //! with strict overflow-safe subtraction bounds and anti-OOM caps.
 
+import core.bits
+import core.simd
 import std.strings
 
 /// Hard anti-OOM bounds on incoming RESP frames and pipelines.
@@ -63,14 +65,90 @@ def RespValue {
 	}
 }
 
-internal fun FindCrlf(buf: Slice[U8], start: I64) -> I64 {
-	let n = buf.Len()
-	var i = start
-	for n - i >= 2 {
-		if buf[i] == b'\r' && buf[i + 1] == b'\n' {
-			return i
+/// Zero-allocation ASCII case-insensitive equality against an uppercase ASCII literal `upper`.
+@NoGC
+pub fun AsciiEqualsUpper(s: String, upper: String) -> Bool {
+	let n = s.Len()
+	if n != upper.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var b = s.ByteAt(i)
+		if b >= b'a' && b <= b'z' {
+			b = (b - 32u8) as U8
+		}
+		if b != upper.ByteAt(i) {
+			return false
 		}
 		i += 1
+	}
+	true
+}
+
+/// SIMD-accelerated (`core.simd.U8x16`) CRLF (`\r\n`) scanner over `buf[start..]`.
+@NoGC
+internal fun FindCrlf(buf: Slice[U8], start: I64) -> I64 {
+	let n = buf.Len()
+	if start < 0 || n - start < 2 {
+		return -1
+	}
+	var i = start
+	fixed (buf) {
+		// SAFETY: `buf` is pinned; `n - i >= 17` guarantees both `p + i` and `p + i + 1` have 16 readable bytes.
+		unsafe {
+			let p = buf.AsPtr()
+			if n - i >= 17 {
+				let vCr = simd.U8x16.Splat(b'\r')
+				let vLf = simd.U8x16.Splat(b'\n')
+				for n - i >= 17 {
+					let m = simd.U8x16.Load(p + i).EqMask(vCr) & simd.U8x16.Load(p + i + 1).EqMask(vLf)
+					if m != 0u32 {
+						return i + bits.TrailingZeros32(m)
+					}
+					i += 16
+				}
+			}
+			for n - i >= 2 {
+				if p[i] == b'\r' && p[i + 1] == b'\n' {
+					return i
+				}
+				i += 1
+			}
+		}
+	}
+	-1
+}
+
+/// SIMD-accelerated (`core.simd.U8x16`) LF (`\n`) scanner bounded by `limit`.
+@NoGC
+internal fun FindLfBounded(buf: Slice[U8], start: I64, limit: I64) -> I64 {
+	let end = if limit < buf.Len() { limit } else { buf.Len() }
+	if start < 0 || start >= end {
+		return -1
+	}
+	var i = start
+	fixed (buf) {
+		// SAFETY: `buf` is pinned; `end <= buf.Len()` and `end - i >= 16` guarantees 16 readable bytes at `p + i`.
+		unsafe {
+			let p = buf.AsPtr()
+			if end - i >= 16 {
+				let vLf = simd.U8x16.Splat(b'\n')
+				for end - i >= 16 {
+					let m = simd.U8x16.Load(p + i).EqMask(vLf)
+					if m != 0u32 {
+						return i + bits.TrailingZeros32(m)
+					}
+					i += 16
+				}
+			}
+			for i < end {
+				if p[i] == b'\n' {
+					return i
+				}
+				i += 1
+			}
+		}
 	}
 	-1
 }
@@ -116,42 +194,80 @@ fun ParseStrictSignedI64(data: Slice[U8]) -> ?I64 {
 fun InternHotCommandBytes(s: Slice[U8]) -> String {
 	let n = s.Len()
 	if n == 3 {
-		let b0 = s[0]
-		let b1 = s[1]
-		let b2 = s[2]
-		if (b0 == b'G' || b0 == b'g') && (b1 == b'E' || b1 == b'e') && (b2 == b'T' || b2 == b't') {
+		let b0 = s[0] & 0xDFu8
+		let b1 = s[1] & 0xDFu8
+		let b2 = s[2] & 0xDFu8
+		if b0 == b'G' && b1 == b'E' && b2 == b'T' {
 			return "GET"
 		}
-		if (b0 == b'S' || b0 == b's') && (b1 == b'E' || b1 == b'e') && (b2 == b'T' || b2 == b't') {
+		if b0 == b'S' && b1 == b'E' && b2 == b'T' {
 			return "SET"
 		}
-		if (b0 == b'D' || b0 == b'd') && (b1 == b'E' || b1 == b'e') && (b2 == b'L' || b2 == b'l') {
+		if b0 == b'D' && b1 == b'E' && b2 == b'L' {
 			return "DEL"
 		}
+		if b0 == b'T' && b1 == b'T' && b2 == b'L' {
+			return "TTL"
+		}
 	} else if n == 4 {
-		let b0 = s[0]
-		let b1 = s[1]
-		let b2 = s[2]
-		let b3 = s[3]
-		if (b0 == b'H' || b0 == b'h') && (b1 == b'G' || b1 == b'g') &&
-				(b2 == b'E' || b2 == b'e') && (b3 == b'T' || b3 == b't') {
+		let b0 = s[0] & 0xDFu8
+		let b1 = s[1] & 0xDFu8
+		let b2 = s[2] & 0xDFu8
+		let b3 = s[3] & 0xDFu8
+		if b0 == b'H' && b1 == b'G' && b2 == b'E' && b3 == b'T' {
 			return "HGET"
 		}
-		if (b0 == b'H' || b0 == b'h') && (b1 == b'S' || b1 == b's') &&
-				(b2 == b'E' || b2 == b'e') && (b3 == b'T' || b3 == b't') {
+		if b0 == b'H' && b1 == b'S' && b2 == b'E' && b3 == b'T' {
 			return "HSET"
 		}
-		if (b0 == b'P' || b0 == b'p') && (b1 == b'I' || b1 == b'i') &&
-				(b2 == b'N' || b2 == b'n') && (b3 == b'G' || b3 == b'g') {
+		if b0 == b'P' && b1 == b'I' && b2 == b'N' && b3 == b'G' {
 			return "PING"
 		}
-		if (b0 == b'I' || b0 == b'i') && (b1 == b'N' || b1 == b'n') &&
-				(b2 == b'C' || b2 == b'c') && (b3 == b'R' || b3 == b'r') {
+		if b0 == b'I' && b1 == b'N' && b2 == b'C' && b3 == b'R' {
 			return "INCR"
 		}
-		if (b0 == b'Z' || b0 == b'z') && (b1 == b'A' || b1 == b'a') &&
-				(b2 == b'D' || b2 == b'd') && (b3 == b'D' || b3 == b'd') {
+		if b0 == b'D' && b1 == b'E' && b2 == b'C' && b3 == b'R' {
+			return "DECR"
+		}
+		if b0 == b'R' && b1 == b'P' && b2 == b'O' && b3 == b'P' {
+			return "RPOP"
+		}
+		if b0 == b'L' && b1 == b'P' && b2 == b'O' && b3 == b'P' {
+			return "LPOP"
+		}
+		if b0 == b'Z' && b1 == b'A' && b2 == b'D' && b3 == b'D' {
 			return "ZADD"
+		}
+		if b0 == b'M' && b1 == b'G' && b2 == b'E' && b3 == b'T' {
+			return "MGET"
+		}
+		if b0 == b'M' && b1 == b'S' && b2 == b'E' && b3 == b'T' {
+			return "MSET"
+		}
+	} else if n == 5 {
+		let b0 = s[0] & 0xDFu8
+		let b1 = s[1] & 0xDFu8
+		let b2 = s[2] & 0xDFu8
+		let b3 = s[3] & 0xDFu8
+		let b4 = s[4] & 0xDFu8
+		if b0 == b'L' && b1 == b'P' && b2 == b'U' && b3 == b'S' && b4 == b'H' {
+			return "LPUSH"
+		}
+		if b0 == b'R' && b1 == b'P' && b2 == b'U' && b3 == b'S' && b4 == b'H' {
+			return "RPUSH"
+		}
+	} else if n == 6 {
+		let b0 = s[0] & 0xDFu8
+		let b1 = s[1] & 0xDFu8
+		let b2 = s[2] & 0xDFu8
+		let b3 = s[3] & 0xDFu8
+		let b4 = s[4] & 0xDFu8
+		let b5 = s[5] & 0xDFu8
+		if b0 == b'E' && b1 == b'X' && b2 == b'I' && b3 == b'S' && b4 == b'T' && b5 == b'S' {
+			return "EXISTS"
+		}
+		if b0 == b'E' && b1 == b'X' && b2 == b'P' && b3 == b'I' && b4 == b'R' && b5 == b'E' {
+			return "EXPIRE"
 		}
 	}
 	String.FromBytes(s)
@@ -244,28 +360,28 @@ pub fun ParseCommandFrameInto(buf: Slice[U8], off: I64, args: List[String]) -> ?
 		return .Ok(.Some(pos - off))
 	}
 
-	// Inline command path (e.g. `PING\r\n` or `SET foo "bar baz"\n`).
-	var lineEnd: I64 = -1
-	var step: I64 = 1
-	var p = off
-	for p < n {
-		if buf[p] == b'\n' {
-			if p > off && buf[p - 1] == b'\r' {
-				lineEnd = p - 1
-				step = 2
-			} else {
-				lineEnd = p
-				step = 1
-			}
-			break
-		}
-		if p - off > MAX_INLINE_LINE {
+	// Inline command path (e.g. `PING\r\n` or `SET foo "bar baz"\n`) using SIMD LF scan.
+	let scanLimit = if n - off > MAX_INLINE_LINE + 1 {
+		off + MAX_INLINE_LINE + 1
+	} else {
+		n
+	}
+	let lfPos = FindLfBounded(buf, off, scanLimit)
+	if lfPos < 0 {
+		if n - off > MAX_INLINE_LINE {
 			return .Err(RedisErr.New("ERR", "Protocol error: inline command exceeds 64KiB limit"))
 		}
-		p += 1
-	}
-	if lineEnd < 0 {
 		return .Ok(.None)
+	}
+	let lineEnd = if lfPos > off && buf[lfPos - 1] == b'\r' {
+		lfPos - 1
+	} else {
+		lfPos
+	}
+	let step = if lfPos > off && buf[lfPos - 1] == b'\r' {
+		2
+	} else {
+		1
 	}
 	let parsed = try SplitInlineCommand(buf[off..lineEnd])
 	var k: I64 = 0

@@ -136,10 +136,55 @@ pub struct RespCommandBatch {
 	pub cmdBytes: List[I64]
 }
 
+@NoGC
 fun ShouldStopBatchAfter(verbRaw: String) -> Bool {
-	let v = verbRaw.ToAsciiUpper()
-	v == "PSYNC" || v == "QUIT" || v == "BLPOP" || v == "BRPOP" || v == "XREAD" ||
-		v == "SUBSCRIBE" || v == "PSUBSCRIBE" || v == "REPLICAOF" || v == "SLAVEOF"
+	let n = verbRaw.Len()
+	if n == 4 {
+		return protocol.AsciiEqualsUpper(verbRaw, "QUIT")
+	}
+	if n == 5 {
+		return protocol.AsciiEqualsUpper(verbRaw, "PSYNC") ||
+			protocol.AsciiEqualsUpper(verbRaw, "BLPOP") ||
+			protocol.AsciiEqualsUpper(verbRaw, "BRPOP") ||
+			protocol.AsciiEqualsUpper(verbRaw, "XREAD")
+	}
+	if n == 7 {
+		return protocol.AsciiEqualsUpper(verbRaw, "SLAVEOF")
+	}
+	if n == 9 {
+		return protocol.AsciiEqualsUpper(verbRaw, "SUBSCRIBE") || protocol.AsciiEqualsUpper(verbRaw, "REPLICAOF")
+	}
+	if n == 10 {
+		return protocol.AsciiEqualsUpper(verbRaw, "PSUBSCRIBE")
+	}
+	false
+}
+
+@NoGC
+fun IsHotDirectCommand(v: String) -> I64 {
+	// Returns: 0 = not hot, 1 = read-only (GET/HGET/PING), 2 = write (SET/DEL/INCR/HSET/RPOP), 3 = list push (LPUSH/RPUSH).
+	let n = v.Len()
+	if n == 3 {
+		if protocol.AsciiEqualsUpper(v, "GET") {
+			return 1
+		}
+		if protocol.AsciiEqualsUpper(v, "SET") || protocol.AsciiEqualsUpper(v, "DEL") {
+			return 2
+		}
+	} else if n == 4 {
+		if protocol.AsciiEqualsUpper(v, "HGET") || protocol.AsciiEqualsUpper(v, "PING") {
+			return 1
+		}
+		if protocol.AsciiEqualsUpper(v, "HSET") || protocol.AsciiEqualsUpper(v, "INCR") ||
+				protocol.AsciiEqualsUpper(v, "RPOP") {
+			return 2
+		}
+	} else if n == 5 {
+		if protocol.AsciiEqualsUpper(v, "LPUSH") || protocol.AsciiEqualsUpper(v, "RPUSH") {
+			return 3
+		}
+	}
+	0
 }
 
 /// Builds a `smart_socket.Protocol[RespCommandBatch]` decoder backed directly by
@@ -651,12 +696,15 @@ fun HandleSmartRedisBatch(
 			continue
 		}
 
-		// Fast path for authenticated non-MULTI hot commands.
+		// Fast path for authenticated non-MULTI hot commands (zero ToAsciiUpper alloc).
 		let verb0 = args[0]
-		if (*st).authed && !(*st).tx.inMulti &&
-				(verb0 == "GET" || verb0 == "SET" || verb0 == "HGET" || verb0 == "HSET" ||
-				verb0 == "INCR" || verb0 == "DEL") {
-			if verb0 != "GET" && verb0 != "HGET" && srv.repl.IsReadOnlyReplica() {
+		let hotKind = if (*st).authed && !(*st).tx.inMulti {
+			IsHotDirectCommand(verb0)
+		} else {
+			0
+		}
+		if hotKind != 0 {
+			if hotKind >= 2 && srv.repl.IsReadOnlyReplica() {
 				txBuf.AppendSlice(statics.readonlyErr.AsSlice())
 				continue
 			}
@@ -669,6 +717,37 @@ fun HandleSmartRedisBatch(
 					protocol.EncodeCommandInto(replWireBuf, args)
 				} else if srv.repl.IsMasterFast() {
 					srv.repl.AddMasterOffsetFast(consumed)
+				}
+				if hotKind == 3 && args.Len() >= 2 {
+					srv.waiters.NotifyListKey(args[1])
+				}
+			}
+			// Zero-copy static SharedBytes fast path for single-command non-pipelined OK/PONG/Null replies.
+			if batch.cmds.Len() == 1 && txBuf.Len() == 0 && aofBatch.Len() == 0 && replWireBuf.Len() == 0 {
+				match execRes.0 {
+					.SimpleString(ss) => if ss == "OK" {
+						if session.WriteShared(statics.ok).IsErr() {
+							session.Close(true)
+						}
+						return
+					} else if ss == "PONG" {
+						if session.WriteShared(statics.pong).IsErr() {
+							session.Close(true)
+						}
+						return
+					}
+					.Null => {
+						let nf = if (*st).proto >= 3 {
+							statics.nullResp3
+						} else {
+							statics.nullResp2
+						}
+						if session.WriteShared(nf).IsErr() {
+							session.Close(true)
+						}
+						return
+					}
+					_ => {}
 				}
 			}
 			if !EmitSmartReply(srv, session, pool, statics, aofBatch, replWireBuf, txBuf, execRes.0, (*st).proto) {
@@ -775,7 +854,7 @@ fun HandleSmartRedisBatch(
 			}
 			let helloMap: List[protocol.RespMapPair] = [
 				protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
-				protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.2") },
+				protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.3") },
 				protocol.RespMapPair{ key: .Bulk("proto"); val: .Int((*st).proto) },
 				protocol.RespMapPair{ key: .Bulk("id"); val: .Int((*st).clientId) },
 				protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
