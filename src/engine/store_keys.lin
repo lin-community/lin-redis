@@ -252,7 +252,7 @@ def RedisStore {
 	internal fun CmdInfoLocked(self) -> struct(protocol.RespValue, Bool) {
 		let st = self.inner
 		let sb = StringBuilder.WithCapacity(256)
-		sb.Append("# Server\r\nredis_version:7.2.0-lin-redis\r\nlin_redis_version:0.3.4\r\n# Stats\r\ntotal_commands_processed:")
+		sb.Append("# Server\r\nredis_version:7.2.0-lin-redis\r\nlin_redis_version:0.3.5\r\n# Stats\r\ntotal_commands_processed:")
 		sb.AppendI64((*st).commandsProcessed)
 		sb.Append("\r\nevicted_keys:")
 		sb.AppendI64((*st).evictionCount)

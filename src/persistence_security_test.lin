@@ -328,7 +328,7 @@ pub fun TestRespBombAuthAndTtlBoundarySecurity(t: ^testing.Test) {
 		_ => t.Fail("valid AUTH failed")
 	}
 	match t.AssertOk(SendTcpCmdAndRead(var cli, ["INFO"])) {
-		.Bulk(s) => t.Assert(s.Contains("lin_redis_version:0.3.4"), "INFO advertises 0.3.4: " + s)
+		.Bulk(s) => t.Assert(s.Contains("lin_redis_version:0.3.5"), "INFO advertises 0.3.5: " + s)
 		_ => t.Fail("expected Bulk INFO")
 	}
 

@@ -253,7 +253,7 @@ internal fun EmitSmartReply(
 		replWireBuf.Clear()
 	}
 	var segs = List[smart_socket.WriteSegment].WithCapacity(8)
-	var cur = List[U8].WithCapacity(if txBuf.Len() > 0 {
+	let cur = List[U8].WithCapacity(if txBuf.Len() > 0 {
 		txBuf.Len() + 32
 	} else {
 		64

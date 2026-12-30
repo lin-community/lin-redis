@@ -157,7 +157,7 @@ internal fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, cli
 									srv.repl.PropagateRawSlice(replWireBuf.AsSlice())
 									replWireBuf.Clear()
 								}
-								var segs: Array[Slice[U8], 3] = [txBuf.AsSlice(), s.Bytes(), "\r\n".Bytes()]
+								let segs: Array[Slice[U8], 3] = [txBuf.AsSlice(), s.Bytes(), "\r\n".Bytes()]
 								writeLock.Lock()
 								let ok = conn.WriteVectored(segs.AsSlice())
 								writeLock.Unlock()

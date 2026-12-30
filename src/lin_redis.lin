@@ -40,7 +40,7 @@ pub alias StreamEntry = engine.StreamEntry
 pub alias RedisStream = engine.RedisStream
 pub alias MAX_STREAM_FIELDS_PER_ENTRY = engine.MAX_STREAM_FIELDS_PER_ENTRY
 pub alias STREAM_ID_MAX_PART = engine.STREAM_ID_MAX_PART
-@When(BuildTarget.HAS_THREADS)
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-155
 pub alias StoreLock = engine.StoreLock
 pub alias ListDeque = engine.ListDeque
 pub alias EntryValue = engine.EntryValue

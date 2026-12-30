@@ -128,7 +128,7 @@ fun HandleHelloStep(
 	}
 	let helloMap: List[protocol.RespMapPair] = [
 		protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
-		protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.4") },
+		protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.5") },
 		protocol.RespMapPair{ key: .Bulk("proto"); val: .Int((*st).proto) },
 		protocol.RespMapPair{ key: .Bulk("id"); val: .Int((*st).clientId) },
 		protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
