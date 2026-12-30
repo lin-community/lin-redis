@@ -1,0 +1,365 @@
+//! Sorted Set (`ZSet`) store commands (`ZADD`, `ZREM`, `ZSCORE`, `ZCARD`, `ZRANK`,
+//! `ZREVRANK`, `ZINCRBY`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZCOUNT`, `ZPOPMIN`, `ZPOPMAX`).
+
+import lin_redis.protocol
+import std.strings
+
+internal fun RegisterZSetCommands(reg: Map[String, CommandSpec]) {
+	let spec = CommandSpec{ exec: (s, cmd, args, now) => s.CmdZSetLocked(cmd, args, now) }
+	reg.Set("ZADD", spec)
+	reg.Set("ZREM", spec)
+	reg.Set("ZSCORE", spec)
+	reg.Set("ZCARD", spec)
+	reg.Set("ZRANK", spec)
+	reg.Set("ZREVRANK", spec)
+	reg.Set("ZINCRBY", spec)
+	reg.Set("ZRANGE", spec)
+	reg.Set("ZREVRANGE", spec)
+	reg.Set("ZRANGEBYSCORE", spec)
+	reg.Set("ZCOUNT", spec)
+	reg.Set("ZPOPMIN", spec)
+	reg.Set("ZPOPMAX", spec)
+}
+
+internal fun ParseScoreBound(raw: String) -> ?struct(F64, Bool) {
+	if raw.Len() == 0 {
+		return .None
+	}
+	var excl = false
+	var s = raw
+	if s.ByteAt(0) == b'(' {
+		excl = true
+		s = s.Slice(1, s.Len())
+	}
+	let lo = s.ToAsciiLower()
+	if lo == "-inf" {
+		return .Some(.(-1.0e308 * 10.0, excl))
+	}
+	if lo == "+inf" || lo == "inf" {
+		return .Some(.(1.0e308 * 10.0, excl))
+	}
+	match F64.Parse(s) {
+		.Some(f) => .Some(.(f, excl))
+		.None => .None
+	}
+}
+
+def RedisStore {
+	internal fun CmdZSetLocked(self, cmd: String, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() < 2 {
+			return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+		}
+		let key = args[1]
+		if cmd == "ZADD" {
+			var nx = false
+			var xx = false
+			var gt = false
+			var lt = false
+			var ch = false
+			var idx: I64 = 2
+			for idx < args.Len() {
+				let u = args[idx].ToAsciiUpper()
+				if u == "NX" {
+					nx = true
+					idx += 1
+				} else if u == "XX" {
+					xx = true
+					idx += 1
+				} else if u == "GT" {
+					gt = true
+					idx += 1
+				} else if u == "LT" {
+					lt = true
+					idx += 1
+				} else if u == "CH" {
+					ch = true
+					idx += 1
+				} else {
+					break
+				}
+			}
+			if idx >= args.Len() || (args.Len() - idx) % 2 != 0 {
+				return .(.Error("ERR syntax error"), false)
+			}
+			var expMs: I64 = 0
+			let zs = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => ZSet.New()
+				.Some(e) => {
+					expMs = e.expiresAtMs
+					match e.val {
+						.ZSet(z) => z
+						_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+					}
+				}
+			}
+			var added: I64 = 0
+			var changed: I64 = 0
+			for idx < args.Len() {
+				let sc = match F64.Parse(args[idx]) {
+					.Some(f) => f
+					.None => return .(.Error("ERR value is not a valid float"), false)
+				}
+				let res = zs.Add(args[idx + 1], sc, nx, xx, gt, lt)
+				added += res.0
+				changed += res.1
+				idx += 2
+			}
+			if zs.Len() > 0 {
+				RedisStore.PutEntryLocked(st, key, .ZSet(zs), expMs, nowMs)
+			}
+			return .(.Int(if ch { changed } else { added }), changed > 0)
+		}
+		if cmd == "ZREM" {
+			if args.Len() < 3 {
+				return .(.Error("ERR wrong number of arguments for 'zrem' command"), false)
+			}
+			let e = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.Some(v) => v
+				.None => return .(.Int(0), false)
+			}
+			let zs = match e.val {
+				.ZSet(z) => z
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			var rem: I64 = 0
+			var i: I64 = 2
+			for i < args.Len() {
+				if zs.Remove(args[i]) {
+					rem += 1
+				}
+				i += 1
+			}
+			if zs.Len() == 0 {
+				_ = RedisStore.DeleteKeyLocked(st, key)
+			} else if rem > 0 {
+				RedisStore.PutEntryLocked(st, key, .ZSet(zs), e.expiresAtMs, nowMs)
+			}
+			return .(.Int(rem), rem > 0)
+		}
+		if cmd == "ZSCORE" {
+			if args.Len() != 3 {
+				return .(.Error("ERR wrong number of arguments for 'zscore' command"), false)
+			}
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Null, false)
+				.Some(e) => match e.val {
+					.ZSet(z) => match z.Score(args[2]) {
+						.Some(f) => .(.Double(f), false)
+						.None => .(.Null, false)
+					}
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "ZCARD" {
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Int(0), false)
+				.Some(e) => match e.val {
+					.ZSet(z) => .(.Int(z.Len()), false)
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "ZRANK" || cmd == "ZREVRANK" {
+			if args.Len() != 3 {
+				return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+			}
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Null, false)
+				.Some(e) => match e.val {
+					.ZSet(z) => {
+						let rk = if cmd == "ZRANK" {
+							z.Rank(args[2])
+						} else {
+							z.RevRank(args[2])
+						}
+						match rk {
+							.Some(r) => .(.Int(r), false)
+							.None => .(.Null, false)
+						}
+					}
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "ZINCRBY" {
+			if args.Len() != 4 {
+				return .(.Error("ERR wrong number of arguments for 'zincrby' command"), false)
+			}
+			let delta = match F64.Parse(args[2]) {
+				.Some(f) => f
+				.None => return .(.Error("ERR value is not a valid float"), false)
+			}
+			var expMs: I64 = 0
+			let zs = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => ZSet.New()
+				.Some(e) => {
+					expMs = e.expiresAtMs
+					match e.val {
+						.ZSet(z) => z
+						_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+					}
+				}
+			}
+			let next = zs.IncrBy(args[3], delta)
+			RedisStore.PutEntryLocked(st, key, .ZSet(zs), expMs, nowMs)
+			return .(.Double(next), true)
+		}
+		if cmd == "ZRANGE" || cmd == "ZREVRANGE" {
+			if args.Len() < 4 {
+				return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+			}
+			let s0 = match I64.Parse(args[2]) {
+				.Some(v) => v
+				.None => return .(.Error("ERR value is not an integer or out of range"), false)
+			}
+			let e0 = match I64.Parse(args[3]) {
+				.Some(v) => v
+				.None => return .(.Error("ERR value is not an integer or out of range"), false)
+			}
+			var withScores = false
+			var rev = cmd == "ZREVRANGE"
+			var oi: I64 = 4
+			for oi < args.Len() {
+				let u = args[oi].ToAsciiUpper()
+				if u == "WITHSCORES" {
+					withScores = true
+				} else if u == "REV" {
+					rev = true
+				}
+				oi += 1
+			}
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Array([]), false)
+				.Some(e) => match e.val {
+					.ZSet(z) => {
+						let entries = z.Range(s0, e0, rev)
+						let out = List[protocol.RespValue].WithCapacity(if withScores {
+							entries.Len() * 2
+						} else {
+							entries.Len()
+						})
+						var i: I64 = 0
+						for i < entries.Len() {
+							out.Push(.Bulk(entries[i].member))
+							if withScores {
+								out.Push(.Double(entries[i].score))
+							}
+							i += 1
+						}
+						.(.Array(out), false)
+					}
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "ZRANGEBYSCORE" || cmd == "ZCOUNT" {
+			if args.Len() < 4 {
+				return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+			}
+			let minB = match ParseScoreBound(args[2]) {
+				.Some(b) => b
+				.None => return .(.Error("ERR min or max is not a float"), false)
+			}
+			let maxB = match ParseScoreBound(args[3]) {
+				.Some(b) => b
+				.None => return .(.Error("ERR min or max is not a float"), false)
+			}
+			var withScores = false
+			var offset: I64 = 0
+			var limit: I64 = -1
+			var oi: I64 = 4
+			for oi < args.Len() {
+				let u = args[oi].ToAsciiUpper()
+				if u == "WITHSCORES" {
+					withScores = true
+					oi += 1
+				} else if u == "LIMIT" && oi + 2 < args.Len() {
+					offset = match I64.Parse(args[oi + 1]) {
+						.Some(v) => v
+						.None => 0
+					}
+					limit = match I64.Parse(args[oi + 2]) {
+						.Some(v) => v
+						.None => -1
+					}
+					oi += 3
+				} else {
+					oi += 1
+				}
+			}
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => if cmd == "ZCOUNT" {
+					.(.Int(0), false)
+				} else {
+					.(.Array([]), false)
+				}
+				.Some(e) => match e.val {
+					.ZSet(z) => {
+						if cmd == "ZCOUNT" {
+							return .(.Int(z.CountByScore(minB.0, minB.1, maxB.0, maxB.1)), false)
+						}
+						let entries = z.RangeByScore(minB.0, minB.1, maxB.0, maxB.1, offset, limit)
+						let out = List[protocol.RespValue].WithCapacity(if withScores {
+							entries.Len() * 2
+						} else {
+							entries.Len()
+						})
+						var i: I64 = 0
+						for i < entries.Len() {
+							out.Push(.Bulk(entries[i].member))
+							if withScores {
+								out.Push(.Double(entries[i].score))
+							}
+							i += 1
+						}
+						.(.Array(out), false)
+					}
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "ZPOPMIN" || cmd == "ZPOPMAX" {
+			let cnt: I64 = if args.Len() >= 3 {
+				match I64.Parse(args[2]) {
+					.Some(n) => if n >= 0 {
+						n
+					} else {
+						return .(.Error("ERR value is out of range"), false)
+					}
+					.None => return .(.Error("ERR value is not an integer"), false)
+				}
+			} else {
+				1
+			}
+			let e = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.Some(v) => v
+				.None => return .(.Array([]), false)
+			}
+			let zs = match e.val {
+				.ZSet(z) => z
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			let popped = if cmd == "ZPOPMIN" {
+				zs.PopMin(cnt)
+			} else {
+				zs.PopMax(cnt)
+			}
+			if zs.Len() == 0 {
+				_ = RedisStore.DeleteKeyLocked(st, key)
+			} else if popped.Len() > 0 {
+				RedisStore.PutEntryLocked(st, key, .ZSet(zs), e.expiresAtMs, nowMs)
+			}
+			let out = List[protocol.RespValue].WithCapacity(popped.Len() * 2)
+			var i: I64 = 0
+			for i < popped.Len() {
+				out.Push(.Bulk(popped[i].member))
+				out.Push(.Double(popped[i].score))
+				i += 1
+			}
+			return .(.Array(out), popped.Len() > 0)
+		}
+		.(.Error("ERR unknown command '" + args[0] + "'"), false)
+	}
+}

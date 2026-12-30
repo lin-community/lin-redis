@@ -1,0 +1,169 @@
+//! Zero-allocation batched RESP2 / RESP3 wire encoder and score formatting helpers.
+
+pub fun AppendCrlf(dst: List[U8]) {
+	dst.Push(b'\r')
+	dst.Push(b'\n')
+}
+
+pub fun AppendI64Ascii(dst: List[U8], val0: I64) {
+	if val0 >= 0 && val0 < 10 {
+		dst.Push(b'0' + val0 as U8)
+		return
+	}
+	var v = val0
+	if v < 0 {
+		dst.Push(b'-')
+		if v == -9223372036854775807 - 1 {
+			dst.AppendSlice("9223372036854775808".Bytes())
+			return
+		}
+		v = -v
+	}
+	var digits = Array[U8, 20].Zero()
+	var cnt: I64 = 0
+	for v > 0 {
+		digits[cnt] = b'0' + (v % 10) as U8
+		v = v / 10
+		cnt += 1
+	}
+	var i = cnt - 1
+	for i >= 0 {
+		dst.Push(digits[i])
+		i -= 1
+	}
+}
+
+pub fun EncodeBulkInto(dst: List[U8], s: String) {
+	let raw = s.Bytes()
+	dst.Push(b'$')
+	AppendI64Ascii(dst, raw.Len())
+	AppendCrlf(dst)
+	if raw.Len() > 0 {
+		dst.AppendSlice(raw)
+	}
+	AppendCrlf(dst)
+}
+
+/// Encodes a command argument list as a RESP2 multibulk array (for AOF logging & tests).
+pub fun EncodeCommandInto(dst: List[U8], args: List[String]) {
+	dst.Push(b'*')
+	AppendI64Ascii(dst, args.Len())
+	AppendCrlf(dst)
+	var i: I64 = 0
+	for i < args.Len() {
+		EncodeBulkInto(dst, args[i])
+		i += 1
+	}
+}
+
+/// Appends `val` directly into `dst` using RESP2 (`proto == 2`) or RESP3 (`proto == 3`).
+pub fun EncodeRespInto(dst: List[U8], val: RespValue, proto: I64) {
+	match val {
+		.SimpleString(s) => {
+			dst.Push(b'+')
+			if s.Len() > 0 {
+				dst.AppendSlice(s.Bytes())
+			}
+			AppendCrlf(dst)
+		}
+		.Error(s) => {
+			dst.Push(b'-')
+			if s.Len() > 0 {
+				dst.AppendSlice(s.Bytes())
+			}
+			AppendCrlf(dst)
+		}
+		.Int(v) => {
+			dst.Push(b':')
+			AppendI64Ascii(dst, v)
+			AppendCrlf(dst)
+		}
+		.Bulk(s) => EncodeBulkInto(dst, s)
+		.Null => {
+			if proto >= 3 {
+				dst.AppendSlice("_\r\n".Bytes())
+			} else {
+				dst.AppendSlice("$-1\r\n".Bytes())
+			}
+		}
+		.Bool(b) => {
+			if proto >= 3 {
+				dst.AppendSlice(if b {
+					"#t\r\n".Bytes()
+				} else {
+					"#f\r\n".Bytes()
+				})
+			} else {
+				dst.AppendSlice(if b {
+					":1\r\n".Bytes()
+				} else {
+					":0\r\n".Bytes()
+				})
+			}
+		}
+		.Double(f) => {
+			let s = FormatScore(f)
+			if proto >= 3 {
+				dst.Push(b',')
+				dst.AppendSlice(s.Bytes())
+				AppendCrlf(dst)
+			} else {
+				EncodeBulkInto(dst, s)
+			}
+		}
+		.Array(items) => {
+			dst.Push(b'*')
+			AppendI64Ascii(dst, items.Len())
+			AppendCrlf(dst)
+			var i: I64 = 0
+			for i < items.Len() {
+				EncodeRespInto(dst, items[i], proto)
+				i += 1
+			}
+		}
+		.Set(items) => {
+			dst.Push(if proto >= 3 { b'~' } else { b'*' })
+			AppendI64Ascii(dst, items.Len())
+			AppendCrlf(dst)
+			var i: I64 = 0
+			for i < items.Len() {
+				EncodeRespInto(dst, items[i], proto)
+				i += 1
+			}
+		}
+		.Push(items) => {
+			dst.Push(if proto >= 3 { b'>' } else { b'*' })
+			AppendI64Ascii(dst, items.Len())
+			AppendCrlf(dst)
+			var i: I64 = 0
+			for i < items.Len() {
+				EncodeRespInto(dst, items[i], proto)
+				i += 1
+			}
+		}
+		.Map(pairs) => {
+			if proto >= 3 {
+				dst.Push(b'%')
+				AppendI64Ascii(dst, pairs.Len())
+			} else {
+				dst.Push(b'*')
+				AppendI64Ascii(dst, pairs.Len() * 2)
+			}
+			AppendCrlf(dst)
+			var i: I64 = 0
+			for i < pairs.Len() {
+				EncodeRespInto(dst, pairs[i].key, proto)
+				EncodeRespInto(dst, pairs[i].val, proto)
+				i += 1
+			}
+		}
+	}
+}
+
+pub fun FormatScore(f: F64) -> String {
+	if f == f as I64 as F64 && f >= -9007199254740992.0 && f <= 9007199254740992.0 {
+		(f as I64).ToString()
+	} else {
+		f.ToString()
+	}
+}

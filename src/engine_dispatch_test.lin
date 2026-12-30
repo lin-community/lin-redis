@@ -1,0 +1,70 @@
+//! Unit tests for panic-free `RedisMetrics.TryNew`/`RedisStore.TryNew`, Strategy Command Registry
+//! dispatch, `ZSet` in-place score updates / zero-alloc `CountByScore`, and power-of-two `ListDeque`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Test
+pub fun TestTryNewMetricsRegistryZSetInPlaceAndPow2Deque(t: ^testing.Test) {
+	// 1. Fallible panic-free constructors & deferred Prometheus counter sync.
+	let metrics = t.AssertOk(RedisMetrics.TryNew())
+	t.Assert(metrics.registry.Render().Contains("lin_redis_commands_total"))
+
+	let store = t.AssertOk(RedisStore.TryNew(StoreConfig.Default()))
+	_ = store.Execute(["SET", "a", "1"], 1000)
+	_ = store.Execute(["GET", "a"], 1000)
+	_ = store.Execute(["HSET", "h", "f1", "v1", "f2", "v2"], 1000)
+	_ = store.Execute(["HSET", "h", "f1", "v1_updated"], 1000)
+	match store.Execute(["HGET", "h", "f1"], 1000).0 {
+		.Bulk(v) => t.Equal(v, "v1_updated")
+		_ => t.Fail("expected updated hash field")
+	}
+	t.Assert(store.RenderMetrics().Contains("lin_redis_commands_total 5"))
+
+	// 2. ZSet in-place score update (within neighbor bounds) + out-of-order move + CountByScore.
+	let zs = ZSet.New()
+	_ = zs.Add("a", 10.0, false, false, false, false)
+	_ = zs.Add("b", 20.0, false, false, false, false)
+	_ = zs.Add("c", 30.0, false, false, false, false)
+	// In-place update: 20.0 -> 25.0 stays strictly between 10.0 and 30.0.
+	let u1 = zs.Add("b", 25.0, false, false, false, false)
+	t.Equal(u1.0, 0)
+	t.Equal(u1.1, 1)
+	t.Assert(zs.Score("b") == .Some(25.0))
+	t.Assert(zs.Rank("b") == .Some(1))
+	// Out-of-order move: 25.0 -> 5.0 moves before "a".
+	let u2 = zs.Add("b", 5.0, false, false, false, false)
+	t.Equal(u2.0, 0)
+	t.Equal(u2.1, 1)
+	t.Assert(zs.Rank("b") == .Some(0))
+	t.Assert(zs.Rank("a") == .Some(1))
+	t.Equal(zs.CountByScore(5.0, false, 30.0, false), 3)
+	t.Equal(zs.CountByScore(5.0, true, 30.0, true), 1)
+
+	// 3. Power-of-two circular ring deque wrap-around, grow, and Trim.
+	let dq = ListDeque.New()
+	var i: I64 = 0
+	for i < 20 {
+		dq.PushLeft("L" + i.ToString())
+		dq.PushRight("R" + i.ToString())
+		i += 1
+	}
+	t.Equal(dq.Len(), 40)
+	t.Assert(dq.PopLeft() == .Some("L19"))
+	t.Assert(dq.PopRight() == .Some("R19"))
+	dq.Trim(0, 5)
+	t.Equal(dq.Len(), 6)
+	dq.PushLeft("head")
+	dq.PushRight("tail")
+	t.Equal(dq.Len(), 8)
+	t.Assert(dq.Get(0) == .Some("head"))
+	t.Assert(dq.Get(-1) == .Some("tail"))
+
+	// 4. Unknown command returns clean RESP Error (zero panic).
+	match store.Execute(["NO_SUCH_REDIS_CMD", "x"], 1000).0 {
+		.Error(msg) => t.Assert(msg.Contains("unknown command"))
+		_ => t.Fail("expected unknown command error")
+	}
+}

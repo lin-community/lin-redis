@@ -1,0 +1,118 @@
+//! Wall-clock millisecond timestamp and strictly iterative ReDoS-proof Glob matcher.
+
+import std.time
+
+/// Returns current Unix epoch wall-clock time in milliseconds (matches Redis `XADD *`,
+/// `EXPIREAT`, and `PEXPIREAT` semantics).
+pub fun NowMillis() -> I64 {
+	time.SystemTime.Now().UnixMillis()
+}
+
+fun MatchCharClass(p: Slice[U8], startBracket: I64, ch: U8) -> struct(Bool, I64) {
+	let n = p.Len()
+	var i = startBracket + 1
+	var negate = false
+	if i < n && (p[i] == b'^' || p[i] == b'!') {
+		negate = true
+		i += 1
+	}
+	var matched = false
+	var closed = false
+	for i < n {
+		let b = p[i]
+		if b == b']' && i > startBracket + 1 {
+			closed = true
+			i += 1
+			break
+		}
+		var lo = b
+		if lo == b'\\' && n - i >= 2 {
+			lo = p[i + 1]
+			i += 2
+		} else {
+			i += 1
+		}
+		if n - i >= 2 && p[i] == b'-' && p[i + 1] != b']' {
+			i += 1
+			var hi = p[i]
+			if hi == b'\\' && n - i >= 2 {
+				hi = p[i + 1]
+				i += 2
+			} else {
+				i += 1
+			}
+			if ch >= lo && ch <= hi {
+				matched = true
+			}
+		} else if ch == lo {
+			matched = true
+		}
+	}
+	if !closed {
+		return .(ch == b'[', startBracket + 1)
+	}
+	.(if negate { !matched } else { matched }, i)
+}
+
+/// Strictly iterative O(N*M) glob matcher immune to exponential ReDoS (e.g. `a*a*a*a*a*b`).
+pub fun MatchGlob(text: String, pattern: String) -> Bool {
+	if pattern == "*" {
+		return true
+	}
+	let t = text.Bytes()
+	let p = pattern.Bytes()
+	let tn = t.Len()
+	let pn = p.Len()
+	var ti: I64 = 0
+	var pi: I64 = 0
+	var starPi: I64 = -1
+	var matchTi: I64 = 0
+	for ti < tn {
+		if pi < pn && p[pi] == b'*' {
+			for pi < pn && p[pi] == b'*' {
+				pi += 1
+			}
+			starPi = pi - 1
+			matchTi = ti
+		} else if pi < pn && p[pi] == b'?' {
+			ti += 1
+			pi += 1
+		} else if pi < pn && p[pi] == b'[' {
+			let cc = MatchCharClass(p, pi, t[ti])
+			if cc.0 {
+				ti += 1
+				pi = cc.1
+			} else if starPi >= 0 {
+				matchTi += 1
+				ti = matchTi
+				pi = starPi + 1
+			} else {
+				return false
+			}
+		} else if pi < pn && p[pi] == b'\\' && pn - pi >= 2 {
+			if p[pi + 1] == t[ti] {
+				ti += 1
+				pi += 2
+			} else if starPi >= 0 {
+				matchTi += 1
+				ti = matchTi
+				pi = starPi + 1
+			} else {
+				return false
+			}
+		} else if pi < pn && p[pi] == t[ti] {
+			ti += 1
+			pi += 1
+		} else if starPi >= 0 {
+			matchTi += 1
+			ti = matchTi
+			pi = starPi + 1
+		} else {
+			return false
+		}
+	}
+	for pi < pn && p[pi] == b'*' {
+		pi += 1
+	}
+	pi == pn
+}

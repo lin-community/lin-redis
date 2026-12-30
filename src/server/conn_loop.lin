@@ -1,0 +1,325 @@
+//! Direct TCP/TLS pipelined connection loop (`useSmartSocket: false` compatibility path).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_redis.engine
+import lin_redis.protocol
+import lin_redis.transport
+import std.strings
+
+internal fun CompactRxBuf(buf: List[U8], pos: I64) -> I64 {
+	if pos == 0 {
+		return 0
+	}
+	let rem = buf.Len() - pos
+	if rem <= 0 {
+		buf.Clear()
+		return 0
+	}
+	if pos >= 8192 {
+		let next = List[U8].WithCapacity(rem)
+		next.AppendSlice(buf.AsSlice()[pos..buf.Len()])
+		buf.Clear()
+		buf.AppendSlice(next.AsSlice())
+		return 0
+	}
+	pos
+}
+
+internal fun FlushBatchesAndTx(
+	srv: RedisServer,
+	var conn: transport.RedisConn,
+	writeLock: engine.StoreLock,
+	aofBatch: List[List[String]],
+	replWireBuf: List[U8],
+	txBuf: List[U8],
+) -> Bool {
+	if aofBatch.Len() > 0 {
+		srv.aof.AppendBatch(aofBatch)
+		aofBatch.Clear()
+	}
+	if replWireBuf.Len() > 0 {
+		srv.repl.PropagateRawSlice(replWireBuf.AsSlice())
+		replWireBuf.Clear()
+	}
+	if txBuf.Len() > 0 {
+		writeLock.Lock()
+		let ok = conn.WriteAll(txBuf.AsSlice())
+		writeLock.Unlock()
+		txBuf.Clear()
+		if !ok {
+			return false
+		}
+	}
+	true
+}
+
+internal fun HandleRedisClient(srv: RedisServer, conn0: transport.RedisConn, clientId: I64) {
+	var conn = conn0
+	defer conn.Close()
+	conn.ConfigureTimeouts(60000, 30000)
+
+	let needsAuth = srv.config.requirePass.Len() > 0
+	let st = box ClientSessionState{
+		clientId: clientId
+		peerIp: conn.PeerIp()
+		authed: !needsAuth
+		proto: 2
+		clientName: ""
+		replicaListenPort: 0
+		tx: engine.TxSession.New()
+		subOpt: .None
+		replicaLink: .None
+		inReplicaMode: false
+	}
+	let writeLock = engine.StoreLock.New()
+
+	defer {
+		if let .Some(sh) = (*st).subOpt {
+			srv.hub.Unregister((*sh).id)
+		}
+	}
+
+	let rxBuf = List[U8].WithCapacity(8192)
+	var rxPos: I64 = 0
+	let txBuf = List[U8].WithCapacity(8192)
+	let replWireBuf = List[U8].WithCapacity(2048)
+	let cmdArgs = List[String].WithCapacity(8)
+
+	for true {
+		if rxBuf.Len() - rxPos == 0 {
+			match conn.ReadInto(rxBuf, 65536) {
+				.Ok(n) => if n <= 0 {
+					return
+				}
+				.Err(_) => return
+			}
+		}
+
+		let aofBatch: List[List[String]] = []
+		var shouldClose = false
+		var parsedAny = false
+		let nowMs = engine.NowMillis()
+
+		for rxPos < rxBuf.Len() {
+			match protocol.ParseCommandFrameInto(rxBuf.AsSlice(), rxPos, cmdArgs) {
+				.Ok(.Some(consumed)) => {
+					parsedAny = true
+					rxPos += consumed
+					if cmdArgs.Len() == 0 {
+						continue
+					}
+					let verb0 = cmdArgs[0]
+					let hotKind = if (*st).authed && !(*st).tx.inMulti {
+						IsHotDirectCommand(verb0)
+					} else {
+						0
+					}
+					if hotKind != 0 {
+						if hotKind >= 2 && srv.repl.IsReadOnlyReplica() {
+							protocol.EncodeRespInto(
+								txBuf,
+								.Error("READONLY You can't write against a read only replica."),
+								(*st).proto,
+							)
+							continue
+						}
+						let execRes = srv.store.Execute(cmdArgs, nowMs)
+						if execRes.1 {
+							if srv.config.enableAof {
+								let cp = List[String].WithCapacity(cmdArgs.Len())
+								var ci: I64 = 0
+								for ci < cmdArgs.Len() {
+									cp.Push(cmdArgs[ci])
+									ci += 1
+								}
+								aofBatch.Push(cp)
+							}
+							if srv.repl.IsBacklogActive() {
+								protocol.EncodeCommandInto(replWireBuf, cmdArgs)
+							} else if srv.repl.IsMasterFast() {
+								srv.repl.AddMasterOffsetFast(consumed)
+							}
+							if hotKind == 3 && cmdArgs.Len() >= 2 {
+								srv.waiters.NotifyListKey(cmdArgs[1])
+							}
+						}
+						match execRes.0 {
+							.Bulk(s) => if s.Len() >= RESP_VECTORED_BULK_THRESHOLD {
+								txBuf.Push(b'$')
+								protocol.AppendI64Ascii(txBuf, s.Len())
+								protocol.AppendCrlf(txBuf)
+								if aofBatch.Len() > 0 {
+									srv.aof.AppendBatch(aofBatch)
+									aofBatch.Clear()
+								}
+								if replWireBuf.Len() > 0 {
+									srv.repl.PropagateRawSlice(replWireBuf.AsSlice())
+									replWireBuf.Clear()
+								}
+								var segs: Array[Slice[U8], 3] = [txBuf.AsSlice(), s.Bytes(), "\r\n".Bytes()]
+								writeLock.Lock()
+								let ok = conn.WriteVectored(segs.AsSlice())
+								writeLock.Unlock()
+								txBuf.Clear()
+								if !ok {
+									return
+								}
+								continue
+							}
+							_ => {}
+						}
+						protocol.EncodeRespInto(txBuf, execRes.0, (*st).proto)
+						continue
+					}
+
+					let args = List[String].WithCapacity(cmdArgs.Len())
+					var ai0: I64 = 0
+					for ai0 < cmdArgs.Len() {
+						args.Push(cmdArgs[ai0])
+						ai0 += 1
+					}
+					let cmd = args[0].ToAsciiUpper()
+					match DispatchSessionCommand(srv, st, cmd, args, needsAuth, aofBatch, replWireBuf, nowMs) {
+						.Reply(val) => protocol.EncodeRespInto(txBuf, val, (*st).proto)
+						.Silent => {}
+						.CloseOk => {
+							protocol.EncodeRespInto(txBuf, .SimpleString("OK"), (*st).proto)
+							shouldClose = true
+							break
+						}
+						.Psync(reqId, reqOff) => {
+							if !FlushBatchesAndTx(srv, var conn, writeLock, aofBatch, replWireBuf, txBuf) {
+								return
+							}
+							HandlePsyncReplicaStream(
+								srv,
+								var conn,
+								reqId,
+								reqOff,
+								(*st).peerIp,
+								(*st).replicaListenPort,
+							)
+							return
+						}
+						.SubscribeCmd(subCmd) => {
+							let sh = match (*st).subOpt {
+								.Some(existing) => existing
+								.None => {
+									let created = srv.hub.Register((*st).proto)
+									(*st).subOpt = .Some(created)
+									let pumpConn = conn
+									let pumpLock = writeLock
+									let pumpInbox = (*created).inbox
+									_ = spawn {
+										let pc = pumpConn
+										for true {
+											match <-pumpInbox {
+												.Some(frame) => {
+													pumpLock.Lock()
+													let ok = pc.WriteAll(frame.AsSlice())
+													pumpLock.Unlock()
+													if !ok {
+														break
+													}
+												}
+												.None => break
+											}
+										}
+									}
+									created
+								}
+							}
+							let kind = subCmd.ToAsciiLower()
+							var si: I64 = 1
+							for si < args.Len() {
+								let ch = args[si]
+								let cnt = if subCmd == "SUBSCRIBE" {
+									srv.hub.Subscribe(sh, ch)
+								} else if subCmd == "PSUBSCRIBE" {
+									srv.hub.PSubscribe(sh, ch)
+								} else if subCmd == "UNSUBSCRIBE" {
+									srv.hub.Unsubscribe(sh, ch)
+								} else {
+									srv.hub.PUnsubscribe(sh, ch)
+								}
+								protocol.EncodeRespInto(txBuf, .Push([.Bulk(kind), .Bulk(ch), .Int(cnt)]), (*st).proto)
+								si += 1
+							}
+						}
+						.BlockingPop(keys, fromLeft, timeoutMs) => {
+							if !FlushBatchesAndTx(srv, var conn, writeLock, aofBatch, replWireBuf, txBuf) {
+								return
+							}
+							let popRes = HandleBlockingListPop(srv, keys, fromLeft, timeoutMs)
+							if let .Some(poppedKey) = popRes.1 {
+								let logCmd: List[String] = [
+									if fromLeft { "LPOP" } else { "RPOP" },
+									poppedKey,
+								]
+								if srv.config.enableAof {
+									aofBatch.Push(logCmd)
+								}
+								if srv.repl.IsMasterFast() {
+									protocol.EncodeCommandInto(replWireBuf, logCmd)
+								}
+							}
+							protocol.EncodeRespInto(txBuf, popRes.0, (*st).proto)
+						}
+						.BlockingXRead(parsed) => {
+							if !FlushBatchesAndTx(srv, var conn, writeLock, aofBatch, replWireBuf, txBuf) {
+								return
+							}
+							let xResp = HandleBlockingXRead(srv, parsed)
+							protocol.EncodeRespInto(txBuf, xResp, (*st).proto)
+						}
+						.StoreCommand => {
+							let execRes = srv.store.Execute(args, nowMs)
+							if execRes.1 {
+								let committed = NormalizeCommittedCommand(args, execRes.0)
+								if srv.config.enableAof {
+									aofBatch.Push(committed)
+								}
+								if srv.repl.IsMasterFast() {
+									protocol.EncodeCommandInto(replWireBuf, committed)
+								}
+								NotifyWaitersAfterWrite(srv, committed)
+							}
+							srv.obs.RecordSpan("redis.command", "db.operation", cmd, true)
+							protocol.EncodeRespInto(txBuf, execRes.0, (*st).proto)
+						}
+					}
+				}
+				.Ok(.None) => break
+				.Err(e) => {
+					protocol.EncodeRespInto(txBuf, .Error(e.ToString()), (*st).proto)
+					shouldClose = true
+					break
+				}
+			}
+		}
+
+		if !FlushBatchesAndTx(srv, var conn, writeLock, aofBatch, replWireBuf, txBuf) {
+			return
+		}
+		rxPos = CompactRxBuf(rxBuf, rxPos)
+		if shouldClose {
+			return
+		}
+		if !parsedAny {
+			if rxBuf.Len() - rxPos >= protocol.MAX_PIPELINE_BUF {
+				let err = "-ERR Protocol error: pipeline buffer limit exceeded (32MiB)\r\n".Bytes()
+				writeLock.Lock()
+				_ = conn.WriteAll(err)
+				writeLock.Unlock()
+				return
+			}
+			match conn.ReadInto(rxBuf, 65536) {
+				.Ok(n) => if n <= 0 {
+					return
+				}
+				.Err(_) => return
+			}
+		}
+	}
+}

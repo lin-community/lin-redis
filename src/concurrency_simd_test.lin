@@ -1,0 +1,316 @@
+//! 8-coroutine concurrent RESP loopback stress test and SIMD CRLF/LF boundary
+//! + zero-allocation hot command dispatch tests.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@Test
+pub fun TestEightCoroutineConcurrentRespLoopbackStress(t: ^testing.Test) {
+	let dataDir = t.TempDir()
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.dataDir = dataDir
+	cfg.enableAof = true
+	cfg.requirePass = "RacePass#032"
+	let srv = t.AssertOk(RedisServer.Bind(cfg))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad addr")
+			return
+		}
+	}
+
+	let workers: I64 = 8
+	let rounds: I64 = 12
+	let done = box atomic.I64.New(0)
+	let errors = box atomic.I64.New(0)
+
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		_ = spawn {
+			defer {
+				_ = (*done).FetchAdd(1)
+			}
+			var sock = match net.TcpStream.Connect(addr) {
+				.Ok(s) => s
+				.Err(_) => {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+			}
+			defer sock.Close()
+			sock.SetReadTimeout(time.Duration.FromMillis(5000))
+			sock.SetWriteTimeout(time.Duration.FromMillis(5000))
+
+			match SendTcpCmdAndRead(var sock, ["PING"]) {
+				.Ok(.Error(m)) => if !m.Contains("NOAUTH") {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				_ => {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+			}
+			match SendTcpCmdAndRead(var sock, ["AUTH", "RacePass#032"]) {
+				.Ok(.SimpleString(s)) => if s != "OK" {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+				_ => {
+					_ = (*errors).FetchAdd(1)
+					return
+				}
+			}
+
+			var r: I64 = 0
+			for r < rounds {
+				let tag = wid.ToString() + ":" + r.ToString()
+				let kStr = "str:" + tag
+				let kTmp = "tmp:" + tag
+
+				match SendTcpCmdAndRead(var sock, ["SET", kStr, "val-" + tag]) {
+					.Ok(.SimpleString(s)) => if s != "OK" {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["GET", kStr]) {
+					.Ok(.Bulk(s)) => if s != "val-" + tag {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["INCR", "shared:cnt"]) {
+					.Ok(.Int(v)) => if v <= 0 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["HSET", "shared:hash", tag, "hv-" + tag]) {
+					.Ok(.Int(_)) => {}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["LPUSH", "shared:list", "item-" + tag]) {
+					.Ok(.Int(v)) => if v <= 0 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				_ = SendTcpCmdAndRead(var sock, ["SET", kTmp, "temp"])
+				match SendTcpCmdAndRead(var sock, ["EXPIRE", kTmp, "60"]) {
+					.Ok(.Int(v)) => if v != 1 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["DEL", kTmp]) {
+					.Ok(.Int(v)) => if v != 1 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["MULTI"]) {
+					.Ok(.SimpleString(s)) => if s != "OK" {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["INCR", "shared:tx_cnt"]) {
+					.Ok(.SimpleString(s)) => if s != "QUEUED" {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["SET", "tx:" + tag, "committed"]) {
+					.Ok(.SimpleString(s)) => if s != "QUEUED" {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["EXEC"]) {
+					.Ok(.Array(arr)) => if arr.Len() != 2 {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*errors).FetchAdd(1)
+						return
+					}
+				}
+				r += 1
+			}
+		}
+
+		w += 1
+	}
+
+	let deadline = NowMillis() + 30_000
+	for (*done).Load() < workers && NowMillis() < deadline {
+		time.SleepMillis(10)
+	}
+	t.Equal((*done).Load(), workers, "all 8 stress coroutines must complete")
+	t.Equal((*errors).Load(), 0, "all 8 stress coroutines must complete with 0 errors")
+
+	let expectedTotal = workers * rounds
+	var verify = t.AssertOk(net.TcpStream.Connect(addr))
+	defer verify.Close()
+	verify.SetReadTimeout(time.Duration.FromMillis(3000))
+	_ = t.AssertOk(SendTcpCmdAndRead(var verify, ["AUTH", "RacePass#032"]))
+
+	match t.AssertOk(SendTcpCmdAndRead(var verify, ["GET", "shared:cnt"])) {
+		.Bulk(s) => t.Equal(s, expectedTotal.ToString(), "shared:cnt == 96")
+		_ => t.Fail("missing shared:cnt")
+	}
+	match t.AssertOk(SendTcpCmdAndRead(var verify, ["GET", "shared:tx_cnt"])) {
+		.Bulk(s) => t.Equal(s, expectedTotal.ToString(), "shared:tx_cnt == 96")
+		_ => t.Fail("missing shared:tx_cnt")
+	}
+	match t.AssertOk(SendTcpCmdAndRead(var verify, ["LLEN", "shared:list"])) {
+		.Int(n) => t.Equal(n, expectedTotal, "shared:list LLEN == 96")
+		_ => t.Fail("missing shared:list")
+	}
+	match t.AssertOk(SendTcpCmdAndRead(var verify, ["HLEN", "shared:hash"])) {
+		.Int(n) => t.Equal(n, expectedTotal, "shared:hash HLEN == 96")
+		_ => t.Fail("missing shared:hash")
+	}
+}
+
+@Test
+pub fun TestSimdCrlfBoundariesAndZeroAllocHotDispatch(t: ^testing.Test) {
+	// 1. Exhaustive SIMD U8x16 CRLF boundary scan across offsets 0..48 including false '\r' at lane 15.
+	var padLen: I64 = 0
+	for padLen <= 48 {
+		let sb = StringBuilder.WithCapacity(padLen + 16)
+		sb.AppendByte(b'+')
+		var j: I64 = 0
+		for j < padLen {
+			if j == 15 || j == 31 {
+				sb.AppendByte(b'\r')
+			} else {
+				sb.AppendByte(b'x')
+			}
+			j += 1
+		}
+		sb.Append("\r\n")
+		let wire = sb.Build()
+		let parsed = t.AssertOk(ParseRespValue(wire.Bytes(), 0, 0))
+		match parsed {
+			.Some(pr) => {
+				t.Equal(pr.1, wire.Len())
+				match pr.0 {
+					.SimpleString(s) => t.Equal(s.Len(), padLen)
+					_ => t.Fail("expected SimpleString")
+				}
+			}
+			.None => t.Fail("expected complete RESP SimpleString for padLen=" + padLen.ToString())
+		}
+		padLen += 1
+	}
+
+	// 2. Inline command SIMD LF boundary across lengths 1..48.
+	let args = List[String].WithCapacity(4)
+	var ilen: I64 = 1
+	for ilen <= 48 {
+		let sb = StringBuilder.WithCapacity(ilen + 8)
+		sb.Append("ping ")
+		var j: I64 = 0
+		for j < ilen {
+			sb.AppendByte(b'a')
+			j += 1
+		}
+		sb.Append("\r\n")
+		let raw = sb.Build()
+		let got = t.AssertOk(ParseCommandFrameInto(raw.Bytes(), 0, args))
+		t.Assert(got == .Some(raw.Len()), "inline SIMD LF parse failed at ilen=" + ilen.ToString())
+		t.Equal(args.Len(), 2)
+		t.Equal(args[1].Len(), ilen)
+		ilen += 1
+	}
+
+	// 3. Zero-alloc case-insensitive hot command dispatch in RedisStore.Execute.
+	let store = RedisStore.New(StoreConfig.Default())
+	let rSet = store.Execute(["sEt", "k", "v1"], 1000)
+	t.Assert(rSet.1)
+	match store.Execute(["gEt", "k"], 1000).0 {
+		.Bulk(s) => t.Equal(s, "v1")
+		_ => t.Fail("mixed-case gEt failed")
+	}
+	match store.Execute(["pInG"], 1000).0 {
+		.SimpleString(s) => t.Equal(s, "PONG")
+		_ => t.Fail("mixed-case pInG failed")
+	}
+	match store.Execute(["iNcR", "cnt"], 1000).0 {
+		.Int(v) => t.Equal(v, 1)
+		_ => t.Fail("mixed-case iNcR failed")
+	}
+	match store.Execute(["hSeT", "h", "f", "hv"], 1000).0 {
+		.Int(v) => t.Equal(v, 1)
+		_ => t.Fail("mixed-case hSeT failed")
+	}
+	match store.Execute(["hGeT", "h", "f"], 1000).0 {
+		.Bulk(s) => t.Equal(s, "hv")
+		_ => t.Fail("mixed-case hGeT failed")
+	}
+	match store.Execute(["lPuSh", "lst", "a", "b"], 1000).0 {
+		.Int(v) => t.Equal(v, 2)
+		_ => t.Fail("mixed-case lPuSh failed")
+	}
+	match store.Execute(["rPoP", "lst"], 1000).0 {
+		.Bulk(s) => t.Equal(s, "a")
+		_ => t.Fail("mixed-case rPoP failed")
+	}
+	match store.Execute(["dEl", "k"], 1000).0 {
+		.Int(v) => t.Equal(v, 1)
+		_ => t.Fail("mixed-case dEl failed")
+	}
+}

@@ -1,0 +1,292 @@
+//! `smart-socket` unified RESP2/RESP3 pipeline, pooled reply buffers, static `SharedBytes`
+//! frames, slow-subscriber backpressure eviction, and slow-replica eviction protection tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import lin_redis.transport
+import smart_socket
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+internal fun RepeatByteString(ch: U8, count: I64) -> String {
+	let buf = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		buf.Push(ch)
+		i += 1
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+@Test
+pub fun TestSmartSocketRespPipelinePooledAndBackpressure(t: ^testing.Test) {
+	// 1. RespWriteBufferPool reuse & oversize eviction guard.
+	let pool = RespWriteBufferPool.New(4, 2048)
+	let b1 = pool.Acquire(128)
+	b1.AppendSlice("+OK\r\n".Bytes())
+	pool.Release(b1)
+	let b2 = pool.Acquire(128)
+	t.Equal(b2.Len(), 0, "pooled RESP buffer cleared on Acquire")
+	pool.Release(b2)
+	let huge = List[U8].WithCapacity(4096)
+	pool.Release(huge)
+	let pStats = pool.Stats()
+	t.Equal(pStats.0, 1, "pool hit count")
+	t.Equal(pStats.1, 1, "pool miss count")
+	t.Equal(pStats.2, 1, "oversize buffer (>2048 cap) not retained")
+
+	// 2. RespStaticFrames immutable SharedBytes.
+	let statics = RespStaticFrames.New()
+	t.Equal(String.FromBytes(statics.ok.AsSlice()), "+OK\r\n")
+	t.Equal(String.FromBytes(statics.pong.AsSlice()), "+PONG\r\n")
+	t.Equal(String.FromBytes(statics.nullResp2.AsSlice()), "$-1\r\n")
+	t.Equal(String.FromBytes(statics.nullResp3.AsSlice()), "_\r\n")
+
+	// 3. NewRespBatchProtocol decodes 16 sticky pipelined commands in a single batch!
+	let proto = NewRespBatchProtocol()
+	let dec = proto.decode
+	var rb = smart_socket.ReadBuffer.New(512, 65536)
+	let pipe = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 16 {
+		EncodeCommandInto(pipe, ["SET", "pk:" + i.ToString(), "pv:" + i.ToString()])
+		i += 1
+	}
+	t.Assert(rb.Append(pipe.AsSlice()[0..10]).IsOk())
+	match dec(var rb) {
+		.Ok(.None) => {}
+		_ => t.Fail("partial RESP frame must return None")
+	}
+	t.Assert(rb.Append(pipe.AsSlice()[10..pipe.Len()]).IsOk())
+	match dec(var rb) {
+		.Ok(.Some(batch)) => {
+			t.Equal(batch.cmds.Len(), 16, "decoded all 16 pipelined commands in one batch")
+			t.Equal(batch.cmds[0][1], "pk:0")
+			t.Equal(batch.cmds[15][1], "pk:15")
+		}
+		_ => t.Fail("expected decoded 16-command batch")
+	}
+	t.Equal(rb.ReadableLen(), 0, "ReadBuffer drained cleanly after batch decode")
+
+	// 4. Slow-client output buffer backpressure protection + healthy client isolation!
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.writeQueueCap = 4
+	cfg.writeBatchMaxBytes = 4096
+	cfg.backpressurePolicy = .CloseSession
+	cfg.useSmartSocket = true
+	let srv = match RedisServer.Bind(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("bind smart-socket RedisServer failed: " + e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+
+	var slowCli = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect slow client: " + e.ToString())
+			return
+		}
+	}
+	defer slowCli.Close()
+	slowCli.SetReadTimeout(time.Duration.FromMillis(3000))
+	match SendTcpCmdAndRead(var slowCli, ["SUBSCRIBE", "flood_ch"]) {
+		.Ok(.Array(_)) => {}
+		.Ok(.Push(_)) => {}
+		_ => {
+			t.Fail("slow subscriber SUBSCRIBE failed")
+			return
+		}
+	}
+
+	var goodCli = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect good client: " + e.ToString())
+			return
+		}
+	}
+	defer goodCli.Close()
+	goodCli.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	let bigPayload = RepeatByteString(b'X', 65_536)
+	var evicted = false
+	var pubRound: I64 = 0
+	for pubRound < 96 {
+		_ = srv.hub.Publish("flood_ch", bigPayload)
+		if let .Some(snap) = srv.Monitor() {
+			if snap.droppedWrites >= 1 {
+				evicted = true
+				break
+			}
+		}
+		pubRound += 1
+	}
+	var waitMs: I64 = 0
+	for !evicted && waitMs < 1000 {
+		if let .Some(snap) = srv.Monitor() {
+			if snap.droppedWrites >= 1 {
+				evicted = true
+				break
+			}
+		}
+		time.SleepMillis(10)
+		waitMs += 10
+	}
+	t.Assert(evicted, "slow subscriber must trigger smart-socket WriteBuffer backpressure eviction")
+
+	match SendTcpCmdAndRead(var goodCli, ["SET", "healthy_k", "alive_ok"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK")
+		_ => t.Fail("healthy client SET failed during slow-client backpressure")
+	}
+	match SendTcpCmdAndRead(var goodCli, ["GET", "healthy_k"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "alive_ok")
+		_ => t.Fail("healthy client GET failed")
+	}
+
+	match srv.Monitor() {
+		.Some(snap) => {
+			t.Assert(snap.totalAccepted >= 2, "accepted >= 2 sessions")
+			t.Assert(snap.messagesIn >= 3 && snap.messagesOut >= 3, "tracked inbound/outbound messages")
+			t.Assert(snap.bytesIn > 0 && snap.bytesOut > 0, "tracked bytesIn/bytesOut")
+		}
+		.None => t.Fail("expected MonitorSnapshot on smart-socket RedisServer")
+	}
+
+	// 5. Legacy listener compatibility (`useSmartSocket: false`) still works cleanly.
+	var legCfg = ServerConfig.Default()
+	legCfg.listenAddr = "127.0.0.1:0"
+	legCfg.useSmartSocket = false
+	let legSrv = match RedisServer.Bind(legCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("legacy bind failed: " + e.ToString())
+			return
+		}
+	}
+	legSrv.StartBackground()
+	defer legSrv.Shutdown()
+	t.Assert(legSrv.Monitor().IsNone(), "legacy mode has no smart-socket monitor")
+	let lAddr = match net.SocketAddr.Parse("127.0.0.1:" + (legSrv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+	var lCli = match net.TcpStream.Connect(lAddr) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	defer lCli.Close()
+	lCli.SetReadTimeout(time.Duration.FromMillis(3000))
+	match SendTcpCmdAndRead(var lCli, ["PING"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "PONG", "legacy RedisServer PING works")
+		_ => t.Fail("legacy RedisServer PING failed")
+	}
+}
+
+@Test
+pub fun TestSlowReplicaBackpressureProtection(t: ^testing.Test) {
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.writeQueueCap = 4
+	cfg.writeBatchMaxBytes = 4096
+	cfg.backpressurePolicy = .CloseSession
+	cfg.useSmartSocket = true
+	let master = match RedisServer.Bind(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("master bind failed: " + e.ToString())
+			return
+		}
+	}
+	master.StartBackground()
+	defer master.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (master.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+
+	var slowRep = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect slow replica: " + e.ToString())
+			return
+		}
+	}
+	defer slowRep.Close()
+	slowRep.SetReadTimeout(time.Duration.FromMillis(3000))
+	let psWire = List[U8].WithCapacity(32)
+	EncodeCommandInto(psWire, ["PSYNC", "?", "-1"])
+	t.Assert(transport.WriteAllRedis(var slowRep, psWire.AsSlice()), "sent PSYNC")
+	let initResp = List[U8].WithCapacity(256)
+	_ = slowRep.Read(initResp, 256)
+	t.Assert(String.FromBytes(initResp.AsSlice()).Contains("+FULLRESYNC "), "slow replica received FULLRESYNC")
+
+	var seenRep = false
+	var w0: I64 = 0
+	for w0 < 50 {
+		if master.repl.ConnectedReplicaCount() == 1 {
+			seenRep = true
+			break
+		}
+		time.SleepMillis(10)
+		w0 += 1
+	}
+	t.Assert(seenRep, "master registered slow replica")
+
+	var cli = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect healthy writer: " + e.ToString())
+			return
+		}
+	}
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	let bigVal = RepeatByteString(b'R', 65_536)
+	var dropped = false
+	var i: I64 = 0
+	for i < 96 {
+		match SendTcpCmdAndRead(var cli, ["SET", "rep_burst:" + i.ToString(), bigVal]) {
+			.Ok(.SimpleString(s)) => t.Equal(s, "OK")
+			_ => {
+				t.Fail("healthy SET failed during slow replica burst")
+				return
+			}
+		}
+		if master.repl.DroppedSlowReplicas() >= 1 {
+			dropped = true
+			break
+		}
+		i += 1
+	}
+	t.Assert(dropped, "stalled slow replica must be evicted by bounded WriteBuffer backpressure")
+
+	var cleaned = false
+	var w1: I64 = 0
+	for w1 < 100 {
+		if master.repl.ConnectedReplicaCount() == 0 {
+			cleaned = true
+			break
+		}
+		time.SleepMillis(10)
+		w1 += 1
+	}
+	t.Assert(cleaned, "evicted slow replica cleaned up from ReplicationManager")
+	match SendTcpCmdAndRead(var cli, ["PING"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "PONG", "master stays healthy after slow replica eviction")
+		_ => t.Fail("master PING failed after eviction")
+	}
+}

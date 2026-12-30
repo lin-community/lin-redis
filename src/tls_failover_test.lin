@@ -1,0 +1,305 @@
+//! Loopback TLS 1.3 (+mTLS) Primary -> Replica `PSYNC` full RDB + live incremental
+//! replication, `READONLY` guard, and `REPLICAOF NO ONE` failover promotion E2E tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+@Test
+pub fun TestTls13PrimaryReplicaPsyncAndFailover(t: ^testing.Test) {
+	// 1. Fail-closed validation of RedisReplTlsConfig.
+	t.Assert(
+		RedisReplTlsConfig{ enabled: true; rootCaPem: ""; insecureSkipVerify: false }
+			.BuildValidatedClientConfig("127.0.0.1")
+			.IsErr(),
+		"enabled replTls without rootCaPem must fail closed",
+	)
+	t.Assert(
+		RedisReplTlsConfig{
+			enabled: true
+			insecureSkipVerify: true
+			clientCertPem: "only-cert"
+			clientKeyPem: ""
+		}.BuildValidatedClientConfig("127.0.0.1").IsErr(),
+		"half mTLS client credentials must fail closed",
+	)
+
+	// 2. Generate Ed25519 CA + Primary server cert + Replica mTLS client cert (community tls 0.5.0).
+	let caKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("CA keygen: " + e)
+			return
+		}
+	}
+	let caDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinRedis Repl CA",
+		caKp.publicKey,
+		"LinRedis Repl CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("CA cert: " + e)
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", caDer)
+
+	let srvKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let srvDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinRedis Repl CA",
+		srvKp.publicKey,
+		"127.0.0.1",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["localhost"],
+		["127.0.0.1"],
+		1,
+		true,
+		false,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let srvCertPem = tls.EncodePemBlock("CERTIFICATE", srvDer)
+	let srvKeyPem = match tls.EncodeEd25519Pkcs8Pem(srvKp.seed) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+
+	let repKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let repDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinRedis Repl CA",
+		repKp.publicKey,
+		"replica-node-1",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["replica-node-1"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(_) => return
+	}
+	let repCertPem = tls.EncodePemBlock("CERTIFICATE", repDer)
+	let repKeyPem = match tls.EncodeEd25519Pkcs8Pem(repKp.seed) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+
+	// 3. Start Primary with TLS 1.3 + mTLS listener (smart-socket) & AUTH.
+	var pCfg = ServerConfig.Default()
+	pCfg.listenAddr = ""
+	pCfg.requirePass = "tls-repl-secret-v03!"
+	pCfg.tls = RedisTlsConfig{
+		listenAddr: "127.0.0.1:0"
+		certPem: srvCertPem
+		keyPem: srvKeyPem
+		requireClientAuth: true
+		clientRootCaPem: caPem
+	}
+	let primary = match RedisServer.Bind(pCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("primary TLS bind failed: " + e.ToString())
+			return
+		}
+	}
+	primary.StartBackground()
+	defer primary.Shutdown()
+
+	// 4. Start Replica with TLS 1.3 + mTLS replication link config & plain control port.
+	var rCfg = ServerConfig.Default()
+	rCfg.listenAddr = "127.0.0.1:0"
+	rCfg.masterAuth = "tls-repl-secret-v03!"
+	rCfg.replTls = RedisReplTlsConfig{
+		enabled: true
+		serverName: "127.0.0.1"
+		rootCaPem: caPem
+		clientCertPem: repCertPem
+		clientKeyPem: repKeyPem
+	}
+	let replica = match RedisServer.Bind(rCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("replica bind failed: " + e.ToString())
+			return
+		}
+	}
+	replica.StartBackground()
+	defer replica.Shutdown()
+
+	var cliTlsCfg = tls.TlsClientConfig.Default()
+	cliTlsCfg.serverName = "127.0.0.1"
+	t.Assert(cliTlsCfg.AddRootCaPem(caPem).IsOk())
+	cliTlsCfg.clientCertPem = repCertPem
+	cliTlsCfg.clientKeyPem = repKeyPem
+	var pCli = match tls.TlsClient.Connect("127.0.0.1", primary.TlsPort() as I64, cliTlsCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect primary TLS failed: " + e)
+			return
+		}
+	}
+	defer pCli.Close()
+	pCli.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	match SendTlsCmdAndRead(var pCli, ["AUTH", "tls-repl-secret-v03!"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK")
+		_ => {
+			t.Fail("primary TLS AUTH failed")
+			return
+		}
+	}
+	_ = SendTlsCmdAndRead(var pCli, ["SET", "tls_pre", "rdb_encrypted_ok"])
+	_ = SendTlsCmdAndRead(var pCli, ["HSET", "tls_hash", "k1", "v1"])
+	_ = SendTlsCmdAndRead(var pCli, ["ZADD", "tls_zset", "42.5", "bob"])
+	_ = SendTlsCmdAndRead(var pCli, ["XADD", "tls_events", "*", "phase", "snapshot"])
+
+	let rAddr = match net.SocketAddr.Parse("127.0.0.1:" + (replica.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+	var rCli = match net.TcpStream.Connect(rAddr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect replica: " + e.ToString())
+			return
+		}
+	}
+	defer rCli.Close()
+	rCli.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	match SendTcpCmdAndRead(var rCli, ["REPLICAOF", "127.0.0.1", (primary.TlsPort() as I64).ToString()]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK", "REPLICAOF over TLS 1.3 accepted")
+		_ => {
+			t.Fail("REPLICAOF failed")
+			return
+		}
+	}
+
+	var synced = false
+	var tries: I64 = 0
+	for tries < 150 {
+		if let .Ok(.Bulk(info)) = SendTcpCmdAndRead(var rCli, ["INFO", "replication"]) {
+			if info.Contains("role:slave") && info.Contains("master_link_status:up") {
+				synced = true
+				break
+			}
+		}
+		time.SleepMillis(20)
+		tries += 1
+	}
+	t.Assert(synced, "replica completed TLS 1.3 mTLS FULLRESYNC and link is up")
+
+	match SendTcpCmdAndRead(var rCli, ["GET", "tls_pre"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "rdb_encrypted_ok")
+		_ => t.Fail("missing tls_pre after TLS FULLRESYNC")
+	}
+	match SendTcpCmdAndRead(var rCli, ["HGET", "tls_hash", "k1"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "v1")
+		_ => t.Fail("missing tls_hash after TLS FULLRESYNC")
+	}
+	match SendTcpCmdAndRead(var rCli, ["XLEN", "tls_events"]) {
+		.Ok(.Int(n)) => t.Equal(n, 1)
+		_ => t.Fail("missing tls_events after TLS FULLRESYNC")
+	}
+
+	_ = SendTlsCmdAndRead(var pCli, ["SET", "tls_live", "streamed_over_tls13"])
+	_ = SendTlsCmdAndRead(var pCli, ["XADD", "tls_events", "*", "phase", "live_tls"])
+	_ = SendTlsCmdAndRead(var pCli, ["RPUSH", "tls_queue", "msg1", "msg2"])
+
+	var liveOk = false
+	var wt: I64 = 0
+	for wt < 150 {
+		if let .Ok(.Int(n)) = SendTcpCmdAndRead(var rCli, ["LLEN", "tls_queue"]) {
+			if n == 2 {
+				liveOk = true
+				break
+			}
+		}
+		time.SleepMillis(20)
+		wt += 1
+	}
+	t.Assert(liveOk, "incremental RPUSH propagated over TLS 1.3")
+	match SendTcpCmdAndRead(var rCli, ["GET", "tls_live"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "streamed_over_tls13", "incremental SET propagated over TLS 1.3")
+		_ => t.Fail("incremental SET missing")
+	}
+	match SendTcpCmdAndRead(var rCli, ["XLEN", "tls_events"]) {
+		.Ok(.Int(n)) => t.Equal(n, 2, "incremental XADD propagated over TLS 1.3")
+		_ => t.Fail("incremental XADD missing")
+	}
+
+	match SendTlsCmdAndRead(var pCli, ["INFO", "replication"]) {
+		.Ok(.Bulk(mInfo)) => t.Assert(mInfo.Contains("connected_slaves:1"), "primary tracks TLS replica")
+		_ => t.Fail("primary INFO replication failed")
+	}
+	match primary.TlsMonitor() {
+		.Some(snap) => t.Assert(snap.totalAccepted >= 2 && snap.bytesOut > 0, "primary TlsMonitor active")
+		.None => t.Fail("expected TlsMonitor on primary")
+	}
+
+	match SendTcpCmdAndRead(var rCli, ["SET", "blocked_write", "1"]) {
+		.Ok(.Error(m)) => t.Assert(m.Contains("READONLY"), "replica blocks writes before failover")
+		_ => t.Fail("expected READONLY on replica")
+	}
+
+	// 5. Failover promotion: `REPLICAOF NO ONE` rotates replId, bumps Epoch, enables writes!
+	let oldReplId = replica.repl.MasterReplId()
+	let oldEpoch = replica.repl.Epoch()
+	match SendTcpCmdAndRead(var rCli, ["REPLICAOF", "NO", "ONE"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK", "REPLICAOF NO ONE promotion succeeded")
+		_ => t.Fail("REPLICAOF NO ONE failed")
+	}
+	t.Assert(replica.repl.Epoch() > oldEpoch, "failover epoch incremented")
+	t.Assert(replica.repl.MasterReplId() != oldReplId, "failover rotated masterReplId")
+
+	match SendTcpCmdAndRead(var rCli, ["ROLE"]) {
+		.Ok(.Array(arr)) => match arr[0] {
+			.Bulk(r) => t.Equal(r, "master", "promoted role is master")
+			_ => t.Fail("expected Bulk role")
+		}
+		_ => t.Fail("ROLE after failover failed")
+	}
+	match SendTcpCmdAndRead(var rCli, ["SET", "post_failover", "writable_primary"]) {
+		.Ok(.SimpleString(s)) => t.Equal(s, "OK", "promoted primary accepts writes")
+		_ => t.Fail("promoted primary write failed")
+	}
+	match SendTcpCmdAndRead(var rCli, ["GET", "post_failover"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "writable_primary")
+		_ => t.Fail("promoted primary read failed")
+	}
+	match SendTcpCmdAndRead(var rCli, ["GET", "tls_live"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "streamed_over_tls13", "replicated state preserved across promotion")
+		_ => t.Fail("replicated key lost after promotion")
+	}
+}

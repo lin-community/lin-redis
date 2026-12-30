@@ -1,0 +1,173 @@
+//! O(1) power-of-two circular ring deque backing Redis List commands (`LPUSH`/`RPUSH`/`LPOP`/`RPOP`).
+
+struct ListDequeInner {
+	buf: List[String]
+	head: I64
+	len: I64
+}
+
+pub struct ListDeque {
+	internal inner: ^ListDequeInner
+}
+
+fun NextPow2Cap(minCap: I64) -> I64 {
+	var cap: I64 = 8
+	for cap < minCap {
+		cap = cap * 2
+	}
+	cap
+}
+
+def ListDeque {
+	pub fun New() -> ListDeque {
+		let initCap: I64 = 8
+		let buf = List[String].WithCapacity(initCap)
+		var i: I64 = 0
+		for i < initCap {
+			buf.Push("")
+			i += 1
+		}
+		ListDeque{ inner: box ListDequeInner{ buf: buf; head: 0; len: 0 } }
+	}
+
+	pub fun Len(self) -> I64 {
+		(*self.inner).len
+	}
+
+	internal fun Grow(st: ^ListDequeInner) {
+		let oldCap = (*st).buf.Len()
+		let mask = oldCap - 1
+		let newCap = oldCap * 2
+		let nb = List[String].WithCapacity(newCap)
+		var i: I64 = 0
+		for i < (*st).len {
+			nb.Push((*st).buf[(*st).head + i & mask])
+			i += 1
+		}
+		for nb.Len() < newCap {
+			nb.Push("")
+		}
+		(*st).buf = nb
+		(*st).head = 0
+	}
+
+	pub fun PushLeft(self, val: String) {
+		let st = self.inner
+		if (*st).len == (*st).buf.Len() {
+			ListDeque.Grow(st)
+		}
+		let mask = (*st).buf.Len() - 1
+		(*st).head = (*st).head - 1 & mask
+		(*st).buf[(*st).head] = val
+		(*st).len += 1
+	}
+
+	pub fun PushRight(self, val: String) {
+		let st = self.inner
+		if (*st).len == (*st).buf.Len() {
+			ListDeque.Grow(st)
+		}
+		let mask = (*st).buf.Len() - 1
+		let tail = (*st).head + (*st).len & mask
+		(*st).buf[tail] = val
+		(*st).len += 1
+	}
+
+	pub fun PopLeft(self) -> ?String {
+		let st = self.inner
+		if (*st).len == 0 {
+			return .None
+		}
+		let mask = (*st).buf.Len() - 1
+		let v = (*st).buf[(*st).head]
+		(*st).buf[(*st).head] = ""
+		(*st).head = (*st).head + 1 & mask
+		(*st).len -= 1
+		.Some(v)
+	}
+
+	pub fun PopRight(self) -> ?String {
+		let st = self.inner
+		if (*st).len == 0 {
+			return .None
+		}
+		let mask = (*st).buf.Len() - 1
+		let tail = (*st).head + (*st).len - 1 & mask
+		let v = (*st).buf[tail]
+		(*st).buf[tail] = ""
+		(*st).len -= 1
+		.Some(v)
+	}
+
+	pub fun Get(self, idx0: I64) -> ?String {
+		let st = self.inner
+		let n = (*st).len
+		let idx = if idx0 < 0 { n + idx0 } else { idx0 }
+		if idx < 0 || idx >= n {
+			return .None
+		}
+		let mask = (*st).buf.Len() - 1
+		.Some((*st).buf[(*st).head + idx & mask])
+	}
+
+	pub fun Set(self, idx0: I64, val: String) -> Bool {
+		let st = self.inner
+		let n = (*st).len
+		let idx = if idx0 < 0 { n + idx0 } else { idx0 }
+		if idx < 0 || idx >= n {
+			return false
+		}
+		let mask = (*st).buf.Len() - 1
+		(*st).buf[(*st).head + idx & mask] = val
+		true
+	}
+
+	pub fun Range(self, start0: I64, stop0: I64) -> List[String] {
+		let st = self.inner
+		let n = (*st).len
+		if n == 0 {
+			return []
+		}
+		var start = if start0 < 0 { n + start0 } else { start0 }
+		var stop = if stop0 < 0 { n + stop0 } else { stop0 }
+		if start < 0 {
+			start = 0
+		}
+		if stop >= n {
+			stop = n - 1
+		}
+		if start > stop || start >= n {
+			return []
+		}
+		let mask = (*st).buf.Len() - 1
+		let out = List[String].WithCapacity(stop - start + 1)
+		var i = start
+		for i <= stop {
+			out.Push((*st).buf[(*st).head + i & mask])
+			i += 1
+		}
+		out
+	}
+
+	pub fun Trim(self, start0: I64, stop0: I64) {
+		let kept = self.Range(start0, stop0)
+		let st = self.inner
+		let newCap = NextPow2Cap(kept.Len() * 2)
+		let nb = List[String].WithCapacity(newCap)
+		var i: I64 = 0
+		for i < kept.Len() {
+			nb.Push(kept[i])
+			i += 1
+		}
+		for nb.Len() < newCap {
+			nb.Push("")
+		}
+		(*st).buf = nb
+		(*st).head = 0
+		(*st).len = kept.Len()
+	}
+
+	pub fun AllItems(self) -> List[String] {
+		self.Range(0, -1)
+	}
+}

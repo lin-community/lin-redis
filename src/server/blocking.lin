@@ -1,0 +1,138 @@
+//! Blocking list/stream command waiters (`BLPOP`, `BRPOP`, `XREAD BLOCK`),
+//! waiter wakeup notification, and `XADD *` ID normalization for AOF/replication parity.
+
+import lin_redis.engine
+import lin_redis.protocol
+import std.strings
+
+/// Normalizes an `XADD key ... * f v ...` command with its concrete generated Stream ID
+/// so AOF persistence and replication followers apply identical entry IDs.
+internal fun NormalizeCommittedCommand(args: List[String], reply: protocol.RespValue) -> List[String] {
+	if args.Len() < 5 {
+		return args
+	}
+	if !protocol.AsciiEqualsUpper(args[0], "XADD") {
+		return args
+	}
+	let genId = match reply {
+		.Bulk(s) => s
+		_ => return args
+	}
+	var idPos: I64 = 2
+	if idPos < args.Len() && protocol.AsciiEqualsUpper(args[idPos], "MAXLEN") {
+		idPos += 1
+		if idPos < args.Len() && (args[idPos] == "~" || args[idPos] == "=") {
+			idPos += 1
+		}
+		idPos += 1
+	}
+	if idPos < args.Len() && args[idPos] == "*" {
+		let out = List[String].WithCapacity(args.Len())
+		var i: I64 = 0
+		for i < args.Len() {
+			out.Push(if i == idPos { genId } else { args[i] })
+			i += 1
+		}
+		return out
+	}
+	args
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+internal fun NotifyWaitersAfterWrite(srv: RedisServer, args: List[String]) {
+	if args.Len() < 2 {
+		return
+	}
+	let verb = args[0]
+	if protocol.AsciiEqualsUpper(verb, "LPUSH") || protocol.AsciiEqualsUpper(verb, "RPUSH") {
+		srv.waiters.NotifyListKey(args[1])
+	} else if protocol.AsciiEqualsUpper(verb, "XADD") {
+		srv.waiters.NotifyStreamKey(args[1])
+	}
+}
+
+/// Executes `BLPOP` / `BRPOP` with immediate `LPUSH`/`RPUSH` wakeup and exact timeout.
+/// Returns `(respValue, poppedKeyOpt)`.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+internal fun HandleBlockingListPop(
+	srv: RedisServer,
+	keys: List[String],
+	fromLeft: Bool,
+	timeoutMs: I64,
+) -> struct(protocol.RespValue, ?String) {
+	// Fast non-blocking check first!
+	match srv.store.TryPopListKeys(keys, fromLeft, engine.NowMillis()) {
+		.Ok(.Some(pair)) => return .(.Array([.Bulk(pair.0), .Bulk(pair.1)]), .Some(pair.0))
+		.Err(e) => return .(.Error(e.ToString()), .None)
+		.Ok(.None) => {}
+	}
+	let startMs = engine.NowMillis()
+	let reg = srv.waiters.RegisterList(keys)
+	srv.store.Metrics().blockedClientsGauge.Set(srv.waiters.BlockedCount() as F64)
+	defer {
+		srv.waiters.UnregisterList(reg.0, keys)
+		srv.store.Metrics().blockedClientsGauge.Set(srv.waiters.BlockedCount() as F64)
+	}
+	for true {
+		match srv.store.TryPopListKeys(keys, fromLeft, engine.NowMillis()) {
+			.Ok(.Some(pair)) => {
+				srv.obs.RecordSpan(
+					"redis.blocking.wait",
+					"db.operation",
+					if fromLeft { "BLPOP" } else { "BRPOP" },
+					true,
+				)
+				return .(.Array([.Bulk(pair.0), .Bulk(pair.1)]), .Some(pair.0))
+			}
+			.Err(e) => return .(.Error(e.ToString()), .None)
+			.Ok(.None) => {}
+		}
+		if (*srv.stopped).Load() {
+			return .(.Null, .None)
+		}
+		if timeoutMs > 0 && engine.NowMillis() - startMs >= timeoutMs {
+			return .(.Null, .None)
+		}
+		_ = engine.WaitOnNotifyChannel(reg.1, timeoutMs, startMs, srv.stopped)
+	}
+	.(.Null, .None)
+}
+
+/// Executes `XREAD [COUNT n] BLOCK <ms> STREAMS ...` resolving `$` once before waiting.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+internal fun HandleBlockingXRead(srv: RedisServer, parsed: engine.ParsedXRead) -> protocol.RespValue {
+	let afterIds = match srv.store.ResolveStreamIds(parsed.keys, parsed.rawIds, engine.NowMillis()) {
+		.Ok(ids) => ids
+		.Err(e) => return .Error(e.ToString())
+	}
+	match srv.store.TryReadStreams(parsed.keys, afterIds, parsed.count, engine.NowMillis()) {
+		.Ok(.Some(resp)) => return resp
+		.Err(e) => return .Error(e.ToString())
+		.Ok(.None) => {}
+	}
+	let startMs = engine.NowMillis()
+	let reg = srv.waiters.RegisterStream(parsed.keys)
+	srv.store.Metrics().blockedClientsGauge.Set(srv.waiters.BlockedCount() as F64)
+	defer {
+		srv.waiters.UnregisterStream(reg.0, parsed.keys)
+		srv.store.Metrics().blockedClientsGauge.Set(srv.waiters.BlockedCount() as F64)
+	}
+	for true {
+		match srv.store.TryReadStreams(parsed.keys, afterIds, parsed.count, engine.NowMillis()) {
+			.Ok(.Some(resp)) => {
+				srv.obs.RecordSpan("redis.blocking.wait", "db.operation", "XREAD", true)
+				return resp
+			}
+			.Err(e) => return .Error(e.ToString())
+			.Ok(.None) => {}
+		}
+		if (*srv.stopped).Load() {
+			return .Null
+		}
+		if parsed.blockMs > 0 && engine.NowMillis() - startMs >= parsed.blockMs {
+			return .Null
+		}
+		_ = engine.WaitOnNotifyChannel(reg.1, parsed.blockMs, startMs, srv.stopped)
+	}
+	.Null
+}

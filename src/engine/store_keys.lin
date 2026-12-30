@@ -1,0 +1,266 @@
+//! Keyspace, TTL, expiration, scan, and `INFO` store commands.
+
+import lin_redis.protocol
+import std.strings
+
+internal fun RegisterKeyCommands(reg: Map[String, CommandSpec]) {
+	RegCmd(reg, "DEL", (s, cmd, args, now) => s.CmdDelLocked(cmd, args, now))
+	RegCmd(reg, "UNLINK", (s, cmd, args, now) => s.CmdDelLocked(cmd, args, now))
+	RegCmd(reg, "EXISTS", (s, _cmd, args, now) => s.CmdExistsLocked(args, now))
+	RegCmd(reg, "TYPE", (s, _cmd, args, now) => s.CmdTypeLocked(args, now))
+	RegCmd(reg, "EXPIRE", (s, cmd, args, now) => s.CmdExpireLocked(cmd, args, now))
+	RegCmd(reg, "PEXPIRE", (s, cmd, args, now) => s.CmdExpireLocked(cmd, args, now))
+	RegCmd(reg, "EXPIREAT", (s, cmd, args, now) => s.CmdExpireLocked(cmd, args, now))
+	RegCmd(reg, "PEXPIREAT", (s, cmd, args, now) => s.CmdExpireLocked(cmd, args, now))
+	RegCmd(reg, "TTL", (s, cmd, args, now) => s.CmdTtlLocked(cmd, args, now))
+	RegCmd(reg, "PTTL", (s, cmd, args, now) => s.CmdTtlLocked(cmd, args, now))
+	RegCmd(reg, "PERSIST", (s, _cmd, args, now) => s.CmdPersistLocked(args, now))
+	RegCmd(reg, "RENAME", (s, _cmd, args, now) => s.CmdRenameLocked(args, now))
+	RegCmd(reg, "DBSIZE", (s, _cmd, _args, _now) => .(.Int((*s.inner).data.Len()), false))
+	RegCmd(reg, "FLUSHDB", (s, _cmd, _args, _now) => s.CmdFlushLocked())
+	RegCmd(reg, "FLUSHALL", (s, _cmd, _args, _now) => s.CmdFlushLocked())
+	RegCmd(reg, "KEYS", (s, _cmd, args, now) => s.CmdKeysLocked(args, now))
+	RegCmd(reg, "SCAN", (s, _cmd, args, now) => s.CmdScanLocked(args, now))
+	RegCmd(reg, "INFO", (s, _cmd, _args, _now) => s.CmdInfoLocked())
+}
+
+def RedisStore {
+	internal fun CmdDelLocked(self, _cmd: String, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		var removed: I64 = 0
+		var i: I64 = 1
+		for i < args.Len() {
+			if let .Some(_) = RedisStore.GetLiveEntryLocked(st, args[i], nowMs) {
+				if RedisStore.DeleteKeyLocked(st, args[i]) {
+					removed += 1
+				}
+			}
+			i += 1
+		}
+		.(.Int(removed), removed > 0)
+	}
+
+	internal fun CmdExistsLocked(self, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		var cnt: I64 = 0
+		var i: I64 = 1
+		for i < args.Len() {
+			if let .Some(_) = RedisStore.GetLiveEntryLocked(st, args[i], nowMs) {
+				cnt += 1
+			}
+			i += 1
+		}
+		.(.Int(cnt), false)
+	}
+
+	internal fun CmdTypeLocked(self, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		if args.Len() != 2 {
+			return .(.Error("ERR wrong number of arguments for 'type' command"), false)
+		}
+		match RedisStore.GetLiveEntryLocked(self.inner, args[1], nowMs) {
+			.None => .(.SimpleString("none"), false)
+			.Some(e) => .(.SimpleString(e.val.TypeName()), false)
+		}
+	}
+
+	internal fun CmdExpireLocked(
+		self,
+		cmd: String,
+		args: List[String],
+		nowMs: I64,
+	) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() != 3 {
+			return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+		}
+		let tval = match I64.Parse(args[2]) {
+			.Some(v) => v
+			.None => return .(.Error("ERR value is not an integer or out of range"), false)
+		}
+		let entry = match RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+			.Some(e) => e
+			.None => return .(.Int(0), false)
+		}
+		let expMs = if cmd == "EXPIRE" {
+			if tval <= 0 {
+				0
+			} else if tval > 9_000_000_000_000 {
+				return .(.Error("ERR invalid expire time"), false)
+			} else {
+				nowMs + tval * 1000
+			}
+		} else if cmd == "PEXPIRE" {
+			if tval <= 0 {
+				0
+			} else if tval > 9_000_000_000_000_000 {
+				return .(.Error("ERR invalid expire time"), false)
+			} else {
+				nowMs + tval
+			}
+		} else if cmd == "EXPIREAT" {
+			if tval <= 0 {
+				0
+			} else if tval > 9_000_000_000_000 {
+				return .(.Error("ERR invalid expire time"), false)
+			} else {
+				tval * 1000
+			}
+		} else {
+			tval
+		}
+		if expMs <= nowMs {
+			_ = RedisStore.DeleteKeyLocked(st, args[1])
+			return .(.Int(1), true)
+		}
+		var updated = entry
+		updated.expiresAtMs = expMs
+		updated.version = RedisStore.BumpVersionLocked(st, args[1])
+		(*st).data.Set(args[1], updated)
+		.(.Int(1), true)
+	}
+
+	internal fun CmdTtlLocked(self, cmd: String, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		if args.Len() != 2 {
+			return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+		}
+		match RedisStore.GetLiveEntryLocked(self.inner, args[1], nowMs) {
+			.None => .(.Int(-2), false)
+			.Some(e) => if e.expiresAtMs <= 0 {
+				.(.Int(-1), false)
+			} else {
+				let remMs = e.expiresAtMs - nowMs
+				if cmd == "PTTL" {
+					.(.Int(remMs), false)
+				} else {
+					.(.Int((remMs + 500) / 1000), false)
+				}
+			}
+		}
+	}
+
+	internal fun CmdPersistLocked(self, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() != 2 {
+			return .(.Error("ERR wrong number of arguments for 'persist' command"), false)
+		}
+		if let .Some(e) = RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+			if e.expiresAtMs > 0 {
+				var u = e
+				u.expiresAtMs = 0
+				u.version = RedisStore.BumpVersionLocked(st, args[1])
+				(*st).data.Set(args[1], u)
+				return .(.Int(1), true)
+			}
+		}
+		.(.Int(0), false)
+	}
+
+	internal fun CmdRenameLocked(self, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() != 3 {
+			return .(.Error("ERR wrong number of arguments for 'rename' command"), false)
+		}
+		let e = match RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+			.Some(v) => v
+			.None => return .(.Error("ERR no such key"), false)
+		}
+		if args[1] != args[2] {
+			_ = RedisStore.DeleteKeyLocked(st, args[1])
+			RedisStore.PutEntryLocked(st, args[2], e.val, e.expiresAtMs, nowMs)
+		}
+		.(.SimpleString("OK"), true)
+	}
+
+	internal fun CmdFlushLocked(self) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if (*st).hasKeyVersionWatch {
+			for k, _ in (*st).data {
+				_ = RedisStore.BumpVersionLocked(st, k)
+			}
+		}
+		(*st).data = [:]
+		(*st).approxMemBytes = 0
+		.(.SimpleString("OK"), true)
+	}
+
+	internal fun CmdKeysLocked(self, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() != 2 {
+			return .(.Error("ERR wrong number of arguments for 'keys' command"), false)
+		}
+		let pat = args[1]
+		let all = (*st).data.Keys()
+		let out: List[protocol.RespValue] = []
+		var i: I64 = 0
+		for i < all.Len() && out.Len() < MAX_KEYS_RESULT {
+			if let .Some(_) = RedisStore.GetLiveEntryLocked(st, all[i], nowMs) {
+				if MatchGlob(all[i], pat) {
+					out.Push(.Bulk(all[i]))
+				}
+			}
+			i += 1
+		}
+		.(.Array(out), false)
+	}
+
+	internal fun CmdScanLocked(self, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() < 2 {
+			return .(.Error("ERR wrong number of arguments for 'scan' command"), false)
+		}
+		let cursor = match I64.Parse(args[1]) {
+			.Some(v) => if v >= 0 { v } else { 0 }
+			.None => return .(.Error("ERR invalid cursor"), false)
+		}
+		var pattern = "*"
+		var count: I64 = 10
+		var i: I64 = 2
+		for i + 1 < args.Len() {
+			let opt = args[i].ToAsciiUpper()
+			if opt == "MATCH" {
+				pattern = args[i + 1]
+			} else if opt == "COUNT" {
+				if let .Some(c) = I64.Parse(args[i + 1]) {
+					if c > 0 {
+						count = if c > MAX_SCAN_COUNT {
+							MAX_SCAN_COUNT
+						} else {
+							c
+						}
+					}
+				}
+			}
+			i += 2
+		}
+		let all = (*st).data.Keys()
+		let batch: List[protocol.RespValue] = []
+		var pos = cursor
+		var checked: I64 = 0
+		for pos < all.Len() && checked < count {
+			if let .Some(_) = RedisStore.GetLiveEntryLocked(st, all[pos], nowMs) {
+				if MatchGlob(all[pos], pattern) {
+					batch.Push(.Bulk(all[pos]))
+				}
+			}
+			pos += 1
+			checked += 1
+		}
+		let nextCursor = if pos >= all.Len() { 0 } else { pos }
+		.(.Array([.Bulk(nextCursor.ToString()), .Array(batch)]), false)
+	}
+
+	internal fun CmdInfoLocked(self) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append("# Server\r\nredis_version:7.2.0-lin-redis\r\nlin_redis_version:0.3.3\r\n# Stats\r\ntotal_commands_processed:")
+		sb.AppendI64((*st).commandsProcessed)
+		sb.Append("\r\nevicted_keys:")
+		sb.AppendI64((*st).evictionCount)
+		sb.Append("\r\nexpired_keys:")
+		sb.AppendI64((*st).expiredCount)
+		sb.Append("\r\n# Keyspace\r\ndb0:keys=")
+		sb.AppendI64((*st).data.Len())
+		sb.Append("\r\n")
+		.(.Bulk(sb.Build()), false)
+	}
+}

@@ -1,0 +1,201 @@
+//! Replication backlog ring propagation, zero-copy `SharedBytes` replica fanout,
+//! lag calculation, `ROLE` reply builder, and `INFO replication` renderer.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_redis.protocol
+import smart_socket
+import std.strings
+
+def ReplicationManager {
+	/// Computes max byte lag between master offset and slowest connected replica.
+	pub fun MaxLagBytes(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if (*st).role == "slave" {
+			return 0
+		}
+		var maxLag: I64 = 0
+		for _, rp in (*st).replicas {
+			let ack = (*(*rp).ackOffset).Load()
+			let lag = (*st).masterReplOffset - ack
+			if lag > maxLag {
+				maxLag = lag
+			}
+		}
+		maxLag
+	}
+
+	/// Appends a committed write command to the bounded replication backlog and fans out
+	/// the exact RESP frame to all connected live replicas (non-blocking bounded queue).
+	pub fun PropagateCommand(self, args: List[String]) {
+		if args.Len() == 0 || !(*self.isMasterFlag).Load() {
+			return
+		}
+		let wire = List[U8].WithCapacity(64)
+		protocol.EncodeCommandInto(wire, args)
+		self.PropagateRawSlice(wire.AsSlice())
+	}
+
+	pub fun PropagateBatch(self, cmds: List[List[String]]) {
+		if cmds.Len() == 0 || !(*self.isMasterFlag).Load() {
+			return
+		}
+		let wire = List[U8].WithCapacity(cmds.Len() * 64)
+		var i: I64 = 0
+		for i < cmds.Len() {
+			protocol.EncodeCommandInto(wire, cmds[i])
+			i += 1
+		}
+		self.PropagateRawSlice(wire.AsSlice())
+	}
+
+	/// O(1) zero-copy ring write of pre-encoded RESP write bytes into the bounded 1 MiB backlog
+	/// plus non-blocking fanout to live connected replicas.
+	pub fun PropagateRawSlice(self, wire: Slice[U8]) {
+		let wLen = wire.Len()
+		if wLen == 0 || !(*self.isMasterFlag).Load() {
+			return
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if (*st).role != "master" {
+			return
+		}
+		(*st).masterReplOffset = (*self.fastOffset).FetchAdd(wLen) + wLen
+		if (*self.backlogActiveFlag).Load() || (*st).backlogBuf.Len() > 0 {
+			if (*st).backlogBuf.Len() == 0 {
+				let ring = List[U8].WithCapacity(MAX_REPL_BACKLOG_BYTES)
+				var z: I64 = 0
+				for z < MAX_REPL_BACKLOG_BYTES {
+					ring.Push(0u8)
+					z += 1
+				}
+				(*st).backlogBuf = ring
+				(*st).backlogHead = 0
+				(*st).backlogLen = 0
+				(*st).backlogStartOffset = (*st).masterReplOffset - wLen
+			}
+			let cap = MAX_REPL_BACKLOG_BYTES
+			if wLen >= cap {
+				let tailStart = wLen - cap
+				var k: I64 = 0
+				for k < cap {
+					(*st).backlogBuf[k] = wire[tailStart + k]
+					k += 1
+				}
+				(*st).backlogHead = 0
+				(*st).backlogLen = cap
+				(*st).backlogStartOffset = (*st).masterReplOffset - cap
+			} else {
+				let writePos = ((*st).backlogHead + (*st).backlogLen) % cap
+				var wi: I64 = 0
+				for wi < wLen {
+					(*st).backlogBuf[(writePos + wi) % cap] = wire[wi]
+					wi += 1
+				}
+				let total = (*st).backlogLen + wLen
+				if total > cap {
+					let drop = total - cap
+					(*st).backlogHead = ((*st).backlogHead + drop) % cap
+					(*st).backlogLen = cap
+					(*st).backlogStartOffset += drop
+				} else {
+					(*st).backlogLen = total
+				}
+			}
+		} else {
+			(*st).backlogStartOffset = (*st).masterReplOffset
+		}
+		if !(*self.hasReplicasFlag).Load() {
+			return
+		}
+		let shared = smart_socket.SharedBytes.FromSlice(wire)
+		for _, rp in (*st).replicas {
+			if !(*(*rp).closed).Load() {
+				match (*rp).session {
+					.Some(sess) => {
+						if sess.WriteShared(shared).IsErr() {
+							// Slow replica hit bounded WriteBuffer backpressure -> disconnect to protect primary!
+							(*(*rp).closed).Store(true)
+							_ = (*self.droppedSlowReplicas).FetchAdd(1)
+							sess.Close(true)
+						}
+					}
+					.None => {
+						let cp = List[U8].WithCapacity(wLen)
+						cp.AppendSlice(wire)
+						if (*rp).inbox.TrySend(cp) != .Ok {
+							// Slow replica overflowed bounded queue -> mark closed to force resync
+							(*(*rp).closed).Store(true)
+							_ = (*self.droppedSlowReplicas).FetchAdd(1)
+							(*rp).inbox.Close()
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Formats standard Redis `ROLE` RESP array response.
+	pub fun BuildRoleResp(self) -> protocol.RespValue {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		if (*st).role == "slave" {
+			return .Array([
+				.Bulk("slave"), .Bulk((*st).masterHost), .Int((*st).masterPort),
+				.Bulk((*st).masterLinkStatus), .Int((*st).slaveReplOffset),
+			])
+		}
+		let reps: List[protocol.RespValue] = []
+		for _, rp in (*st).replicas {
+			let off = (*(*rp).ackOffset).Load()
+			reps.Push(.Array([.Bulk((*rp).peerIp), .Bulk((*rp).listenPort.ToString()), .Bulk(off.ToString())]))
+		}
+		.Array([.Bulk("master"), .Int((*self.fastOffset).Load()), .Array(reps)])
+	}
+
+	/// Renders the `# Replication` section for `INFO` / `INFO replication`.
+	pub fun RenderInfoSection(self) -> String {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append("# Replication\r\nrole:")
+		sb.Append((*st).role)
+		sb.Append("\r\n")
+		if (*st).role == "master" {
+			sb.Append("connected_slaves:")
+			sb.AppendI64((*st).replicas.Len())
+			sb.Append("\r\nmaster_replid:")
+			sb.Append((*st).masterReplId)
+			sb.Append("\r\nmaster_repl_offset:")
+			sb.AppendI64((*self.fastOffset).Load())
+			sb.Append("\r\nrepl_backlog_active:1\r\nrepl_backlog_size:")
+			sb.AppendI64(MAX_REPL_BACKLOG_BYTES)
+			sb.Append("\r\nrepl_backlog_first_byte_offset:")
+			sb.AppendI64((*st).backlogStartOffset)
+			sb.Append("\r\nrepl_backlog_histlen:")
+			sb.AppendI64((*st).backlogLen)
+			sb.Append("\r\n")
+		} else {
+			sb.Append("master_host:")
+			sb.Append((*st).masterHost)
+			sb.Append("\r\nmaster_port:")
+			sb.AppendI64((*st).masterPort)
+			sb.Append("\r\nmaster_link_status:")
+			sb.Append((*st).masterLinkStatus)
+			sb.Append("\r\nmaster_replid:")
+			sb.Append((*st).masterReplId)
+			sb.Append("\r\nslave_repl_offset:")
+			sb.AppendI64((*st).slaveReplOffset)
+			sb.Append("\r\nslave_read_only:")
+			sb.Append(if (*st).slaveReadOnly { "1" } else { "0" })
+			sb.Append("\r\n")
+		}
+		sb.Build()
+	}
+}

@@ -1,0 +1,145 @@
+//! Core store entry types, configuration, and panic-free Prometheus metrics registration.
+
+import lin_redis.protocol
+import prometheus
+
+pub const MAX_KEYS_RESULT: I64 = 10000
+pub const MAX_SCAN_COUNT: I64 = 10000
+
+pub enum EntryValue {
+	Str(String)
+	Hash(Map[String, String])
+	List(ListDeque)
+	Set(Map[String, Bool])
+	ZSet(ZSet)
+	Stream(RedisStream)
+}
+
+def EntryValue {
+	pub fun TypeName(self) -> String {
+		match self {
+			.Str(_) => "string"
+			.Hash(_) => "hash"
+			.List(_) => "list"
+			.Set(_) => "set"
+			.ZSet(_) => "zset"
+			.Stream(_) => "stream"
+		}
+	}
+}
+
+pub struct KeyEntry {
+	pub val: EntryValue
+	pub expiresAtMs: I64
+	pub lastAccessTick: I64
+	pub version: I64
+	pub approxBytes: I64
+}
+
+/// Snapshot item exported for RDB/AOF persistence.
+pub struct SnapshotItem {
+	pub key: String
+	pub entry: KeyEntry
+}
+
+pub struct StoreConfig {
+	pub maxKeys: I64
+	pub maxMemoryBytes: I64
+}
+
+def StoreConfig {
+	pub fun Default() -> StoreConfig {
+		StoreConfig{ maxKeys: 0; maxMemoryBytes: 0 }
+	}
+}
+
+pub struct RedisMetrics {
+	pub registry: prometheus.Registry
+	pub commandsTotal: prometheus.Counter
+	pub evictionsTotal: prometheus.Counter
+	pub expiredTotal: prometheus.Counter
+	pub authFailuresTotal: prometheus.Counter
+	pub tlsHandshakesTotal: prometheus.Counter
+	pub tlsHandshakeErrorsTotal: prometheus.Counter
+	pub keysGauge: prometheus.Gauge
+	pub clientsGauge: prometheus.Gauge
+	pub streamEntriesGauge: prometheus.Gauge
+	pub blockedClientsGauge: prometheus.Gauge
+	pub replicationOffsetGauge: prometheus.Gauge
+	pub replicationLagGauge: prometheus.Gauge
+	pub connectedReplicasGauge: prometheus.Gauge
+}
+
+fun RegisterCounterChecked(
+	reg: prometheus.Registry,
+	name: String,
+	help: String,
+) -> prometheus.Counter ! protocol.RedisErr {
+	match reg.Counter(name, help) {
+		.Ok(c) => .Ok(c)
+		.Err(e) => .Err(protocol.RedisErr.New("ERR", "metrics counter '" + name + "' init failed: " + e.ToString()))
+	}
+}
+
+fun RegisterGaugeChecked(reg: prometheus.Registry, name: String, help: String) -> prometheus.Gauge ! protocol.RedisErr {
+	match reg.Gauge(name, help) {
+		.Ok(g) => .Ok(g)
+		.Err(e) => .Err(protocol.RedisErr.New("ERR", "metrics gauge '" + name + "' init failed: " + e.ToString()))
+	}
+}
+
+def RedisMetrics {
+	/// Registers all built-in Prometheus counters and gauges without panicking.
+	pub fun TryNew() -> RedisMetrics ! protocol.RedisErr {
+		let reg = prometheus.Registry.New()
+		let cmds = try RegisterCounterChecked(reg, "lin_redis_commands_total", "Total Redis commands processed")
+		let evicts = try RegisterCounterChecked(reg, "lin_redis_evictions_total", "Total keys evicted by LRU")
+		let expired = try RegisterCounterChecked(reg, "lin_redis_expired_total", "Total keys expired by TTL")
+		let authFail = try RegisterCounterChecked(reg, "lin_redis_auth_failures_total", "Total failed AUTH attempts")
+		let tlsHs = try RegisterCounterChecked(reg, "lin_redis_tls_handshakes_total", "Total TLS 1.3 handshakes completed")
+		let tlsHsErr = try RegisterCounterChecked(
+			reg,
+			"lin_redis_tls_handshake_errors_total",
+			"Total TLS 1.3 handshake failures",
+		)
+		let keysG = try RegisterGaugeChecked(reg, "lin_redis_keys_current", "Current live key count")
+		let cliG = try RegisterGaugeChecked(reg, "lin_redis_connected_clients", "Current connected TCP clients")
+		let streamG = try RegisterGaugeChecked(
+			reg,
+			"lin_redis_stream_entries_current",
+			"Total live entries across all Redis Streams",
+		)
+		let blockedG = try RegisterGaugeChecked(
+			reg,
+			"lin_redis_blocked_clients",
+			"Current clients blocked on BLPOP/BRPOP/XREAD",
+		)
+		let replOffG = try RegisterGaugeChecked(reg, "lin_redis_replication_offset", "Current replication byte offset")
+		let replLagG = try RegisterGaugeChecked(
+			reg,
+			"lin_redis_replication_lag_bytes",
+			"Maximum replication lag across connected replicas in bytes",
+		)
+		let replCntG = try RegisterGaugeChecked(
+			reg,
+			"lin_redis_connected_replicas",
+			"Current connected replication followers",
+		)
+		.Ok(RedisMetrics{
+			registry: reg
+			commandsTotal: cmds
+			evictionsTotal: evicts
+			expiredTotal: expired
+			authFailuresTotal: authFail
+			tlsHandshakesTotal: tlsHs
+			tlsHandshakeErrorsTotal: tlsHsErr
+			keysGauge: keysG
+			clientsGauge: cliG
+			streamEntriesGauge: streamG
+			blockedClientsGauge: blockedG
+			replicationOffsetGauge: replOffG
+			replicationLagGauge: replLagG
+			connectedReplicasGauge: replCntG
+		})
+	}
+}

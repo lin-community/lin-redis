@@ -1,0 +1,429 @@
+//! Unified `smart-socket` RESP2/RESP3 session handler and `QuickServer` builder
+//! (plain TCP & TLS 1.3/mTLS `CustomTransport`, zero-copy `SharedBytes` static replies,
+//! vectored bulk/multi-bulk writes, and slow-client output buffer backpressure).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_redis.engine
+import lin_redis.protocol
+import lin_redis.transport
+import smart_socket
+import std.net
+import std.strings
+import tls
+
+internal fun HandleSmartRedisBatch(
+	srv: RedisServer,
+	pool: RespWriteBufferPool,
+	statics: RespStaticFrames,
+	session: smart_socket.Session,
+	st: ^ClientSessionState,
+	batch: RespCommandBatch,
+) {
+	// If this session has transitioned into master->replica PSYNC streaming mode,
+	// only consume inbound `REPLCONF ACK <offset>` heartbeats on the single-owner loop!
+	if (*st).inReplicaMode {
+		var ri: I64 = 0
+		for ri < batch.cmds.Len() {
+			let args = batch.cmds[ri]
+			if args.Len() >= 3 && args[0].ToAsciiUpper() == "REPLCONF" && args[1].ToAsciiUpper() == "ACK" {
+				if let .Some(off) = I64.Parse(args[2]) {
+					if let .Some(link) = (*st).replicaLink {
+						srv.repl.UpdateReplicaAck(link, off)
+					}
+				}
+			}
+			ri += 1
+		}
+		return
+	}
+
+	let needsAuth = srv.config.requirePass.Len() > 0
+	let txBuf = pool.Acquire(2048)
+	defer pool.Release(txBuf)
+	let replWireBuf = pool.Acquire(1024)
+	defer pool.Release(replWireBuf)
+	let aofBatch: List[List[String]] = []
+	let nowMs = engine.NowMillis()
+	var shouldClose = false
+
+	var bi: I64 = 0
+	for bi < batch.cmds.Len() {
+		let args = batch.cmds[bi]
+		let consumed = batch.cmdBytes[bi]
+		bi += 1
+		if consumed < 0 {
+			let errMsg = if args.Len() > 0 {
+				args[0]
+			} else {
+				"ERR Protocol error"
+			}
+			protocol.EncodeRespInto(txBuf, .Error(errMsg), (*st).proto)
+			shouldClose = true
+			break
+		}
+		if args.Len() == 0 {
+			continue
+		}
+
+		// Fast path for authenticated non-MULTI hot commands (zero ToAsciiUpper alloc).
+		let verb0 = args[0]
+		let hotKind = if (*st).authed && !(*st).tx.inMulti {
+			IsHotDirectCommand(verb0)
+		} else {
+			0
+		}
+		if hotKind != 0 {
+			if hotKind >= 2 && srv.repl.IsReadOnlyReplica() {
+				txBuf.AppendSlice(statics.readonlyErr.AsSlice())
+				continue
+			}
+			let execRes = srv.store.Execute(args, nowMs)
+			if execRes.1 {
+				if srv.config.enableAof {
+					aofBatch.Push(args)
+				}
+				if srv.repl.IsBacklogActive() {
+					protocol.EncodeCommandInto(replWireBuf, args)
+				} else if srv.repl.IsMasterFast() {
+					srv.repl.AddMasterOffsetFast(consumed)
+				}
+				if hotKind == 3 && args.Len() >= 2 {
+					srv.waiters.NotifyListKey(args[1])
+				}
+			}
+			if batch.cmds.Len() == 1 && txBuf.Len() == 0 && aofBatch.Len() == 0 && replWireBuf.Len() == 0 {
+				match execRes.0 {
+					.SimpleString(ss) => if ss == "OK" {
+						if session.WriteShared(statics.ok).IsErr() {
+							session.Close(true)
+						}
+						return
+					} else if ss == "PONG" {
+						if session.WriteShared(statics.pong).IsErr() {
+							session.Close(true)
+						}
+						return
+					}
+					.Null => {
+						let nf = if (*st).proto >= 3 {
+							statics.nullResp3
+						} else {
+							statics.nullResp2
+						}
+						if session.WriteShared(nf).IsErr() {
+							session.Close(true)
+						}
+						return
+					}
+					_ => {}
+				}
+			}
+			if !EmitSmartReply(srv, session, statics, aofBatch, replWireBuf, txBuf, execRes.0, (*st).proto) {
+				session.Close(true)
+				return
+			}
+			continue
+		}
+
+		let cmd = verb0.ToAsciiUpper()
+		match DispatchSessionCommand(srv, st, cmd, args, needsAuth, aofBatch, replWireBuf, nowMs) {
+			.Reply(val) => {
+				if !EmitSmartReply(srv, session, statics, aofBatch, replWireBuf, txBuf, val, (*st).proto) {
+					session.Close(true)
+					return
+				}
+			}
+			.Silent => {}
+			.CloseOk => {
+				txBuf.AppendSlice(statics.ok.AsSlice())
+				shouldClose = true
+				break
+			}
+			.Psync(reqId, reqOff) => {
+				if !FlushSmartSessionBatches(srv, session, aofBatch, replWireBuf, txBuf) {
+					session.Close(true)
+					return
+				}
+				let ps = srv.repl.RegisterPsyncSession(reqId, reqOff, (*st).peerIp, (*st).replicaListenPort, session)
+				let canContinue = ps.0
+				let replId = ps.1
+				let curOff = ps.2
+				let delta = ps.3
+				let link = ps.4
+				(*st).replicaLink = .Some(link)
+				(*st).inReplicaMode = true
+
+				if canContinue {
+					let hdr = "+CONTINUE " + replId + "\r\n"
+					var hdrBuf = List[U8].WithCapacity(hdr.Len())
+					hdrBuf.AppendSlice(hdr.Bytes())
+					var deltaOwned = delta
+					if session.WriteVectoredPair(var hdrBuf, var deltaOwned).IsErr() {
+						session.Close(true)
+						return
+					}
+					srv.obs.RecordSpan("redis.replication.psync", "mode", "continue", true)
+				} else {
+					var rdb = engine.EncodeRdbBytes(srv.store, engine.NowMillis())
+					let hdr = "+FULLRESYNC " + replId + " " + curOff.ToString() + "\r\n$" +
+						rdb.Len().ToString() + "\r\n"
+					var hdrBuf = List[U8].WithCapacity(hdr.Len())
+					hdrBuf.AppendSlice(hdr.Bytes())
+					if session.WriteVectoredPair(var hdrBuf, var rdb).IsErr() {
+						session.Close(true)
+						return
+					}
+					srv.obs.RecordSpan("redis.replication.psync", "mode", "fullresync", true)
+				}
+				return
+			}
+			.SubscribeCmd(subCmd) => {
+				let sh = match (*st).subOpt {
+					.Some(existing) => existing
+					.None => {
+						let created = srv.hub.Register((*st).proto)
+						(*st).subOpt = .Some(created)
+						let pumpSession = session
+						let pumpInbox = (*created).inbox
+						_ = spawn {
+							for true {
+								match <-pumpInbox {
+									.Some(frame0) => {
+										var frame = frame0
+										let shBytes = smart_socket.SharedBytes.FromOwned(var frame)
+										if pumpSession.WriteShared(shBytes).IsErr() {
+											pumpSession.Close(true)
+											break
+										}
+									}
+									.None => break
+								}
+							}
+						}
+						created
+					}
+				}
+				let kind = subCmd.ToAsciiLower()
+				var si: I64 = 1
+				for si < args.Len() {
+					let ch = args[si]
+					let cnt = if subCmd == "SUBSCRIBE" {
+						srv.hub.Subscribe(sh, ch)
+					} else if subCmd == "PSUBSCRIBE" {
+						srv.hub.PSubscribe(sh, ch)
+					} else if subCmd == "UNSUBSCRIBE" {
+						srv.hub.Unsubscribe(sh, ch)
+					} else {
+						srv.hub.PUnsubscribe(sh, ch)
+					}
+					protocol.EncodeRespInto(txBuf, .Push([.Bulk(kind), .Bulk(ch), .Int(cnt)]), (*st).proto)
+					si += 1
+				}
+			}
+			.BlockingPop(keys, fromLeft, timeoutMs) => {
+				if !FlushSmartSessionBatches(srv, session, aofBatch, replWireBuf, txBuf) {
+					session.Close(true)
+					return
+				}
+				let curProto = (*st).proto
+				session.PauseRead()
+				let bSrv = srv
+				let bSess = session
+				_ = spawn {
+					let popRes = HandleBlockingListPop(bSrv, keys, fromLeft, timeoutMs)
+					if let .Some(poppedKey) = popRes.1 {
+						let logCmd: List[String] = [
+							if fromLeft { "LPOP" } else { "RPOP" },
+							poppedKey,
+						]
+						if bSrv.config.enableAof {
+							bSrv.aof.AppendCommand(logCmd)
+						}
+						if bSrv.repl.IsMasterFast() {
+							bSrv.repl.PropagateCommand(logCmd)
+						}
+					}
+					var out = List[U8].WithCapacity(128)
+					protocol.EncodeRespInto(out, popRes.0, curProto)
+					_ = bSess.WriteOwned(var out)
+					bSess.ResumeRead()
+				}
+				return
+			}
+			.BlockingXRead(parsed) => {
+				if !FlushSmartSessionBatches(srv, session, aofBatch, replWireBuf, txBuf) {
+					session.Close(true)
+					return
+				}
+				let curProto = (*st).proto
+				session.PauseRead()
+				let xSrv = srv
+				let xSess = session
+				_ = spawn {
+					let xResp = HandleBlockingXRead(xSrv, parsed)
+					var out = List[U8].WithCapacity(256)
+					protocol.EncodeRespInto(out, xResp, curProto)
+					_ = xSess.WriteOwned(var out)
+					xSess.ResumeRead()
+				}
+				return
+			}
+			.StoreCommand => {
+				let execRes = srv.store.Execute(args, nowMs)
+				if execRes.1 {
+					let committed = NormalizeCommittedCommand(args, execRes.0)
+					if srv.config.enableAof {
+						aofBatch.Push(committed)
+					}
+					if srv.repl.IsMasterFast() {
+						protocol.EncodeCommandInto(replWireBuf, committed)
+					}
+					NotifyWaitersAfterWrite(srv, committed)
+				}
+				srv.obs.RecordSpan("redis.command", "db.operation", cmd, true)
+				if !EmitSmartReply(srv, session, statics, aofBatch, replWireBuf, txBuf, execRes.0, (*st).proto) {
+					session.Close(true)
+					return
+				}
+			}
+		}
+	}
+
+	if !FlushSmartSessionBatches(srv, session, aofBatch, replWireBuf, txBuf) {
+		session.Close(true)
+		return
+	}
+	if shouldClose {
+		session.Close(false)
+	}
+}
+
+/// Builds a configured `smart_socket.QuickServer[RespCommandBatch]` for either plain TCP or
+/// community `tls 0.5.0` TLS 1.3 (+mTLS) RESP2/RESP3 ingress.
+internal fun BuildSmartRedisQuickServer(
+	srvSlot: ^?RedisServer,
+	cfg: ServerConfig,
+	tlsCfgOpt: ?tls.TlsServerConfig,
+	pool: RespWriteBufferPool,
+	statics: RespStaticFrames,
+) -> smart_socket.QuickServer[RespCommandBatch] ! protocol.RedisErr {
+	let maxC = if cfg.maxConns > 0 { cfg.maxConns } else { 512 }
+	let opts = smart_socket.ServerOptions{
+		readBufferBytes: 16_384
+		maxReadBufferBytes: protocol.MAX_PIPELINE_BUF
+		writeQueueCap: if cfg.writeQueueCap > 0 {
+			cfg.writeQueueCap
+		} else {
+			256
+		}
+		writeBatchMaxBytes: if cfg.writeBatchMaxBytes > 0 {
+			cfg.writeBatchMaxBytes
+		} else {
+			65_536
+		}
+		maxSessions: maxC
+		backpressure: cfg.backpressurePolicy
+		noDelay: true
+	}
+	let sessions = Mutex[Map[I64, ^ClientSessionState]].New(Map[I64, ^ClientSessionState].New())
+	let needsAuth = cfg.requirePass.Len() > 0
+
+	let proc = smart_socket.MessageProcessor[RespCommandBatch]{
+		process: (session, batch) => {
+			let srvOpt = *srvSlot
+			let stOpt = sessions.With(m => (*m).Get(session.Id()))
+			match srvOpt {
+				.Some(srv) => match stOpt {
+					.Some(st) => HandleSmartRedisBatch(srv, pool, statics, session, st, batch)
+					.None => session.Close(true)
+				}
+				.None => session.Close(true)
+			}
+		}
+		onStateEvent: (session, ev) => {
+			let srvOpt = *srvSlot
+			match ev {
+				.NewSession => {
+					if let .Some(srv) = srvOpt {
+						let cur = (*srv.activeConns).FetchAdd(1) + 1
+						srv.store.Metrics().clientsGauge.Set(cur as F64)
+						let cid = (*srv.nextClientId).FetchAdd(1)
+						let peerIp = smart_socket.ExtractRemoteIp(session.RemoteAddr())
+						let st = box ClientSessionState{
+							clientId: cid
+							peerIp: if peerIp.Len() > 0 { peerIp } else { "unknown" }
+							authed: !needsAuth
+							proto: 2
+							clientName: ""
+							replicaListenPort: 0
+							tx: engine.TxSession.New()
+							subOpt: .None
+							replicaLink: .None
+							inReplicaMode: false
+						}
+						sessions.With { m => (*m).Set(session.Id(), st) }
+					}
+				}
+				.DecodeError(err) => {
+					let msg = if err.message.StartsWith("ERR ") {
+						"-" + err.message + "\r\n"
+					} else {
+						"-ERR " + err.message + "\r\n"
+					}
+					_ = session.Write(msg.Bytes())
+					session.Close(false)
+				}
+				.SessionClosed => {
+					let removed = sessions.With { m =>
+						let opt = (*m).Get(session.Id())
+						_ = (*m).Delete(session.Id())
+						opt
+					}
+					if let .Some(srv) = srvOpt {
+						if let .Some(st) = removed {
+							if let .Some(sh) = (*st).subOpt {
+								srv.hub.Unregister((*sh).id)
+							}
+							if let .Some(link) = (*st).replicaLink {
+								srv.repl.UnregisterReplica((*link).id)
+							}
+							let after = (*srv.activeConns).FetchSub(1) - 1
+							srv.store.Metrics().clientsGauge.Set(after as F64)
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	var qs = smart_socket.QuickServer[RespCommandBatch]
+		.New(NewServerRespBatchProtocol(), proc)
+		.WithOptions(opts)
+
+	if let .Some(tcfg) = tlsCfgOpt {
+		qs = qs.WithTransportAdapter((tcp0: net.TcpStream) => {
+			var tcp = tcp0
+			_ = tcp.SetNoDelay(true)
+			match tls.TlsServer.Accept(tcp, tcfg) {
+				.Ok(tlsStream) => {
+					if let .Some(srv) = *srvSlot {
+						srv.store.Metrics().tlsHandshakesTotal.Inc()
+						srv.obs.RecordSpan("redis.tls.handshake", "tls.version", "1.3", true)
+					}
+					.Ok(transport.BuildTlsCustomTransport(tlsStream))
+				}
+				.Err(e) => {
+					if let .Some(srv) = *srvSlot {
+						srv.store.Metrics().tlsHandshakeErrorsTotal.Inc()
+						srv.obs.RecordSpan("redis.tls.handshake", "tls.version", "1.3", false)
+					}
+					.Err(smart_socket.SocketError.New(.Tls, e))
+				}
+			}
+		})
+	}
+
+	.Ok(qs)
+}

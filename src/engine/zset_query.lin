@@ -1,0 +1,223 @@
+//! `O(log N + K)` SkipList rank/range queries, zero-allocation `CountByScore`,
+//! and `PopMin`/`PopMax` operations for `ZSet`.
+
+def ZSet {
+	/// `O(log N)` 0-based ascending rank via SkipList level spans.
+	pub fun Rank(self, member: String) -> ?I64 {
+		let st = self.inner
+		let score = match (*st).scores.Get(member) {
+			.Some(s) => s
+			.None => return .None
+		}
+		var r: I64 = 0
+		var x = (*st).head
+		var i = (*st).level - 1
+		for i >= 0 {
+			for true {
+				let nxt = (*st).nodes[x].forward[i]
+				if nxt < 0 {
+					break
+				}
+				let nn = (*st).nodes[nxt]
+				let cmp = CompareZKey(nn.score, nn.member, score, member)
+				if cmp <= 0 {
+					r += (*st).nodes[x].span[i]
+					x = nxt
+					if cmp == 0 {
+						return .Some(r - 1)
+					}
+				} else {
+					break
+				}
+			}
+			i -= 1
+		}
+		.None
+	}
+
+	pub fun RevRank(self, member: String) -> ?I64 {
+		match self.Rank(member) {
+			.Some(r) => .Some((*self.inner).length - 1 - r)
+			.None => .None
+		}
+	}
+
+	internal fun NodeAtRank(st: ^ZSetInner, rank1Based: I64) -> I64 {
+		var traversed: I64 = 0
+		var x = (*st).head
+		var i = (*st).level - 1
+		for i >= 0 {
+			for true {
+				let nxt = (*st).nodes[x].forward[i]
+				if nxt < 0 || traversed + (*st).nodes[x].span[i] > rank1Based {
+					break
+				}
+				traversed += (*st).nodes[x].span[i]
+				x = nxt
+			}
+			if traversed == rank1Based {
+				return x
+			}
+			i -= 1
+		}
+		-1
+	}
+
+	/// `O(log N + K)` range query by 0-based rank (supporting negative indices and `rev`).
+	pub fun Range(self, start0: I64, stop0: I64, rev: Bool) -> List[ZSetEntry] {
+		let st = self.inner
+		let n = (*st).length
+		if n == 0 {
+			return []
+		}
+		var start = if start0 < 0 { n + start0 } else { start0 }
+		var stop = if stop0 < 0 { n + stop0 } else { stop0 }
+		if start < 0 {
+			start = 0
+		}
+		if stop >= n {
+			stop = n - 1
+		}
+		if start > stop || start >= n {
+			return []
+		}
+		let count = stop - start + 1
+		let out = List[ZSetEntry].WithCapacity(count)
+		if !rev {
+			var cur = ZSet.NodeAtRank(st, start + 1)
+			var k: I64 = 0
+			for k < count && cur >= 0 {
+				let nd = (*st).nodes[cur]
+				out.Push(ZSetEntry{ member: nd.member; score: nd.score })
+				cur = nd.forward[0]
+				k += 1
+			}
+		} else {
+			let revRank1 = n - start
+			var cur = ZSet.NodeAtRank(st, revRank1)
+			var k: I64 = 0
+			for k < count && cur >= 0 {
+				let nd = (*st).nodes[cur]
+				out.Push(ZSetEntry{ member: nd.member; score: nd.score })
+				cur = nd.backward
+				k += 1
+			}
+		}
+		out
+	}
+
+	internal fun FirstInScoreRange(st: ^ZSetInner, minScore: F64, minEx: Bool) -> I64 {
+		var x = (*st).head
+		var i = (*st).level - 1
+		for i >= 0 {
+			for true {
+				let nxt = (*st).nodes[x].forward[i]
+				if nxt < 0 {
+					break
+				}
+				let sc = (*st).nodes[nxt].score
+				if (minEx && sc <= minScore) || (!minEx && sc < minScore) {
+					x = nxt
+				} else {
+					break
+				}
+			}
+			i -= 1
+		}
+		(*st).nodes[x].forward[0]
+	}
+
+	/// `O(log N + K)` score-range query with inclusive/exclusive bounds and optional offset/count.
+	pub fun RangeByScore(
+		self,
+		minScore: F64,
+		minEx: Bool,
+		maxScore: F64,
+		maxEx: Bool,
+		offset: I64,
+		limit: I64,
+	) -> List[ZSetEntry] {
+		let st = self.inner
+		let out: List[ZSetEntry] = []
+		if (*st).length == 0 {
+			return out
+		}
+		var cur = ZSet.FirstInScoreRange(st, minScore, minEx)
+		var skipped: I64 = 0
+		for cur >= 0 {
+			let nd = (*st).nodes[cur]
+			if (maxEx && nd.score >= maxScore) || (!maxEx && nd.score > maxScore) {
+				break
+			}
+			if skipped < offset {
+				skipped += 1
+			} else {
+				out.Push(ZSetEntry{ member: nd.member; score: nd.score })
+				if limit >= 0 && out.Len() >= limit {
+					break
+				}
+			}
+			cur = nd.forward[0]
+		}
+		out
+	}
+
+	/// Zero-allocation score-range count.
+	pub fun CountByScore(self, minScore: F64, minEx: Bool, maxScore: F64, maxEx: Bool) -> I64 {
+		let st = self.inner
+		if (*st).length == 0 {
+			return 0
+		}
+		var cur = ZSet.FirstInScoreRange(st, minScore, minEx)
+		var cnt: I64 = 0
+		for cur >= 0 {
+			let nd = (*st).nodes[cur]
+			if (maxEx && nd.score >= maxScore) || (!maxEx && nd.score > maxScore) {
+				break
+			}
+			cnt += 1
+			cur = nd.forward[0]
+		}
+		cnt
+	}
+
+	pub fun PopMin(self, count: I64) -> List[ZSetEntry] {
+		let st = self.inner
+		let out: List[ZSetEntry] = []
+		var k: I64 = 0
+		for k < count && (*st).length > 0 {
+			let first = (*st).nodes[(*st).head].forward[0]
+			if first < 0 {
+				break
+			}
+			let m = (*st).nodes[first].member
+			let sc = (*st).nodes[first].score
+			out.Push(ZSetEntry{ member: m; score: sc })
+			_ = self.Remove(m)
+			k += 1
+		}
+		out
+	}
+
+	pub fun PopMax(self, count: I64) -> List[ZSetEntry] {
+		let st = self.inner
+		let out: List[ZSetEntry] = []
+		var k: I64 = 0
+		for k < count && (*st).length > 0 {
+			let last = (*st).tail
+			if last < 0 {
+				break
+			}
+			let m = (*st).nodes[last].member
+			let sc = (*st).nodes[last].score
+			out.Push(ZSetEntry{ member: m; score: sc })
+			_ = self.Remove(m)
+			k += 1
+		}
+		out
+	}
+
+	pub fun AllEntries(self) -> List[ZSetEntry] {
+		self.Range(0, -1, false)
+	}
+}

@@ -1,0 +1,231 @@
+//! Set data-structure commands (`SADD`, `SREM`, `SISMEMBER`, `SCARD`, `SMEMBERS`, `SPOP`,
+//! `SUNION`, `SINTER`, `SDIFF`).
+
+import lin_redis.protocol
+
+internal fun RegisterSetCommands(reg: Map[String, CommandSpec]) {
+	let spec = CommandSpec{ exec: (s, cmd, args, now) => s.CmdSetTypeLocked(cmd, args, now) }
+	reg.Set("SADD", spec)
+	reg.Set("SREM", spec)
+	reg.Set("SISMEMBER", spec)
+	reg.Set("SCARD", spec)
+	reg.Set("SMEMBERS", spec)
+	reg.Set("SPOP", spec)
+	reg.Set("SUNION", spec)
+	reg.Set("SINTER", spec)
+	reg.Set("SDIFF", spec)
+}
+
+def RedisStore {
+	internal fun CmdSetTypeLocked(
+		self,
+		cmd: String,
+		args: List[String],
+		nowMs: I64,
+	) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() < 2 {
+			return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+		}
+		let key = args[1]
+		if cmd == "SADD" {
+			if args.Len() < 3 {
+				return .(.Error("ERR wrong number of arguments for 'sadd' command"), false)
+			}
+			var expMs: I64 = 0
+			let s = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => {
+					let ns: Map[String, Bool] = [:]
+					ns
+				}
+				.Some(e) => {
+					expMs = e.expiresAtMs
+					match e.val {
+						.Set(sm) => sm
+						_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+					}
+				}
+			}
+			let beforeLen = s.Len()
+			var i: I64 = 2
+			for i < args.Len() {
+				s.Set(args[i], true)
+				i += 1
+			}
+			let added = s.Len() - beforeLen
+			RedisStore.PutEntryLocked(st, key, .Set(s), expMs, nowMs)
+			return .(.Int(added), added > 0)
+		}
+		if cmd == "SREM" {
+			if args.Len() < 3 {
+				return .(.Error("ERR wrong number of arguments for 'srem' command"), false)
+			}
+			let e = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.Some(v) => v
+				.None => return .(.Int(0), false)
+			}
+			let s = match e.val {
+				.Set(sm) => sm
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			var rem: I64 = 0
+			var i: I64 = 2
+			for i < args.Len() {
+				if s.Delete(args[i]) {
+					rem += 1
+				}
+				i += 1
+			}
+			if s.Len() == 0 {
+				_ = RedisStore.DeleteKeyLocked(st, key)
+			} else if rem > 0 {
+				RedisStore.PutEntryLocked(st, key, .Set(s), e.expiresAtMs, nowMs)
+			}
+			return .(.Int(rem), rem > 0)
+		}
+		if cmd == "SISMEMBER" {
+			if args.Len() != 3 {
+				return .(.Error("ERR wrong number of arguments for 'sismember' command"), false)
+			}
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Int(0), false)
+				.Some(e) => match e.val {
+					.Set(sm) => .(.Int(if sm.Has(args[2]) { 1 } else { 0 }), false)
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "SCARD" {
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Int(0), false)
+				.Some(e) => match e.val {
+					.Set(sm) => .(.Int(sm.Len()), false)
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "SMEMBERS" {
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Set([]), false)
+				.Some(e) => match e.val {
+					.Set(sm) => {
+						let out = List[protocol.RespValue].WithCapacity(sm.Len())
+						for mk, _ in sm {
+							out.Push(.Bulk(mk))
+						}
+						.(.Set(out), false)
+					}
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "SPOP" {
+			let e = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.Some(v) => v
+				.None => return .(.Null, false)
+			}
+			let sm = match e.val {
+				.Set(m) => m
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			let ks = sm.Keys()
+			if ks.Len() == 0 {
+				return .(.Null, false)
+			}
+			if args.Len() == 3 {
+				let cnt = match I64.Parse(args[2]) {
+					.Some(n) => if n >= 0 {
+						n
+					} else {
+						return .(.Error("ERR value is out of range"), false)
+					}
+					.None => return .(.Error("ERR value is not an integer"), false)
+				}
+				let out: List[protocol.RespValue] = []
+				var i: I64 = 0
+				for i < cnt && i < ks.Len() {
+					_ = sm.Delete(ks[i])
+					out.Push(.Bulk(ks[i]))
+					i += 1
+				}
+				if sm.Len() == 0 {
+					_ = RedisStore.DeleteKeyLocked(st, key)
+				} else {
+					RedisStore.PutEntryLocked(st, key, .Set(sm), e.expiresAtMs, nowMs)
+				}
+				return .(.Array(out), out.Len() > 0)
+			}
+			let chosen = ks[0]
+			_ = sm.Delete(chosen)
+			if sm.Len() == 0 {
+				_ = RedisStore.DeleteKeyLocked(st, key)
+			} else {
+				RedisStore.PutEntryLocked(st, key, .Set(sm), e.expiresAtMs, nowMs)
+			}
+			return .(.Bulk(chosen), true)
+		}
+		if cmd == "SUNION" || cmd == "SINTER" || cmd == "SDIFF" {
+			let sets: List[Map[String, Bool]] = []
+			var i: I64 = 1
+			for i < args.Len() {
+				match RedisStore.GetLiveEntryLocked(st, args[i], nowMs) {
+					.None => {
+						let empty: Map[String, Bool] = [:]
+						sets.Push(empty)
+					}
+					.Some(e) => match e.val {
+						.Set(sm) => sets.Push(sm)
+						_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+					}
+				}
+				i += 1
+			}
+			let result: Map[String, Bool] = [:]
+			if cmd == "SUNION" {
+				var si: I64 = 0
+				for si < sets.Len() {
+					for mk, _ in sets[si] {
+						result.Set(mk, true)
+					}
+					si += 1
+				}
+			} else if cmd == "SINTER" && sets.Len() > 0 {
+				for mk, _ in sets[0] {
+					var inAll = true
+					var si: I64 = 1
+					for si < sets.Len() {
+						if !sets[si].Has(mk) {
+							inAll = false
+							break
+						}
+						si += 1
+					}
+					if inAll {
+						result.Set(mk, true)
+					}
+				}
+			} else if cmd == "SDIFF" && sets.Len() > 0 {
+				for mk, _ in sets[0] {
+					var excluded = false
+					var si: I64 = 1
+					for si < sets.Len() {
+						if sets[si].Has(mk) {
+							excluded = true
+							break
+						}
+						si += 1
+					}
+					if !excluded {
+						result.Set(mk, true)
+					}
+				}
+			}
+			let out = List[protocol.RespValue].WithCapacity(result.Len())
+			for rk, _ in result {
+				out.Push(.Bulk(rk))
+			}
+			return .(.Set(out), false)
+		}
+		.(.Error("ERR unknown command '" + args[0] + "'"), false)
+	}
+}

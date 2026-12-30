@@ -1,0 +1,352 @@
+//! Streaming zero-copy RESP2/RESP3 command frame parser, inline command parser,
+//! and recursive RESP2/RESP3 value decoder with strict anti-OOM caps.
+
+import std.strings
+
+/// Fast-path streaming Redis command parser writing arguments into reusable `args` buffer
+/// (eliminating per-command `List` & hot-verb `String` allocations across pipelines).
+pub fun ParseCommandFrameInto(buf: Slice[U8], off: I64, args: List[String]) -> ?I64 ! RedisErr {
+	args.Clear()
+	let n = buf.Len()
+	if n - off < 1 {
+		return .Ok(.None)
+	}
+	let first = buf[off]
+	if first == b'$' {
+		return .Err(RedisErr.New("ERR", "Protocol error: unexpected '$' bulk string at command top level"))
+	}
+	if first == b'*' {
+		let hdrRes = ParseRespLengthLine(buf, off + 1)
+		if hdrRes.0 == 1 {
+			return .Ok(.None)
+		}
+		if hdrRes.0 == 2 {
+			return .Err(RedisErr.New("ERR", "Protocol error: oversized multibulk length"))
+		}
+		if hdrRes.0 != 0 {
+			return .Err(RedisErr.New("ERR", "Protocol error: invalid multibulk length"))
+		}
+		let count = hdrRes.1
+		var pos = hdrRes.2
+		if count < -1 {
+			return .Err(RedisErr.New("ERR", "Protocol error: invalid multibulk length"))
+		}
+		if count <= 0 {
+			return .Ok(.Some(pos - off))
+		}
+		if count > MAX_ARRAY_LEN {
+			return .Err(RedisErr.New("ERR", "Protocol error: multibulk array length exceeds limit (65536)"))
+		}
+		if args.Cap() < count {
+			let maxPossible = (n - pos) / 6
+			let initCap = if count < maxPossible {
+				count
+			} else {
+				maxPossible
+			}
+			if initCap > args.Cap() {
+				args.Reserve(initCap)
+			}
+		}
+		var i: I64 = 0
+		for i < count {
+			if n - pos < 1 {
+				return .Ok(.None)
+			}
+			if buf[pos] != b'$' {
+				return .Err(RedisErr.New("ERR", "Protocol error: expected '$' bulk string in command"))
+			}
+			let lenRes = ParseRespLengthLine(buf, pos + 1)
+			if lenRes.0 == 1 {
+				return .Ok(.None)
+			}
+			if lenRes.0 == 2 {
+				return .Err(RedisErr.New("ERR", "Protocol error: oversized bulk length"))
+			}
+			if lenRes.0 != 0 {
+				return .Err(RedisErr.New("ERR", "Protocol error: invalid bulk length"))
+			}
+			let blen = lenRes.1
+			let dataStart = lenRes.2
+			if blen < 0 || blen > MAX_BULK_BYTES {
+				return .Err(RedisErr.New("ERR", "Protocol error: bulk length out of safe bounds (0..16MiB)"))
+			}
+			if n - dataStart < blen + 2 {
+				return .Ok(.None)
+			}
+			let dataEnd = dataStart + blen
+			if buf[dataEnd] != b'\r' || buf[dataEnd + 1] != b'\n' {
+				return .Err(RedisErr.New("ERR", "Protocol error: missing CRLF after bulk payload"))
+			}
+			let s = if blen == 0 {
+				""
+			} else if i == 0 {
+				InternHotCommandBytes(buf[dataStart..dataEnd])
+			} else {
+				String.FromBytes(buf[dataStart..dataEnd])
+			}
+			args.Push(s)
+			pos = dataEnd + 2
+			i += 1
+		}
+		return .Ok(.Some(pos - off))
+	}
+
+	// Inline command path (e.g. `PING\r\n` or `SET foo "bar baz"\n`) using SIMD LF scan.
+	let scanLimit = if n - off > MAX_INLINE_LINE + 1 {
+		off + MAX_INLINE_LINE + 1
+	} else {
+		n
+	}
+	let lfPos = FindLfBounded(buf, off, scanLimit)
+	if lfPos < 0 {
+		if n - off > MAX_INLINE_LINE {
+			return .Err(RedisErr.New("ERR", "Protocol error: inline command exceeds 64KiB limit"))
+		}
+		return .Ok(.None)
+	}
+	let lineEnd = if lfPos > off && buf[lfPos - 1] == b'\r' {
+		lfPos - 1
+	} else {
+		lfPos
+	}
+	let step = if lfPos > off && buf[lfPos - 1] == b'\r' {
+		2
+	} else {
+		1
+	}
+	let parsed = try SplitInlineCommand(buf[off..lineEnd])
+	var k: I64 = 0
+	for k < parsed.Len() {
+		args.Push(parsed[k])
+		k += 1
+	}
+	.Ok(.Some(lineEnd + step - off))
+}
+
+/// Convenience wrapper allocating a fresh `List[String]` per command frame.
+pub fun ParseCommandFrame(buf: Slice[U8], off: I64) -> ?struct(List[String], I64) ! RedisErr {
+	let args: List[String] = []
+	match try ParseCommandFrameInto(buf, off, args) {
+		.Some(consumed) => .Ok(.Some(.(args, consumed)))
+		.None => .Ok(.None)
+	}
+}
+
+fun SplitInlineCommand(line: Slice[U8]) -> List[String] ! RedisErr {
+	let n = line.Len()
+	let args: List[String] = []
+	var i: I64 = 0
+	for i < n {
+		for i < n && (line[i] == b' ' || line[i] == b'\t') {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		if args.Len() >= MAX_ARRAY_LEN {
+			return .Err(RedisErr.New("ERR", "Protocol error: too many inline arguments"))
+		}
+		let b = line[i]
+		if b == b'"' || b == b'\'' {
+			let quote = b
+			i += 1
+			let sb = StringBuilder.WithCapacity(16)
+			var closed = false
+			for i < n {
+				let c = line[i]
+				if c == b'\\' && n - i >= 2 && quote == b'"' {
+					let next = line[i + 1]
+					if next == b'n' {
+						sb.AppendByte(b'\n')
+					} else if next == b'r' {
+						sb.AppendByte(b'\r')
+					} else if next == b't' {
+						sb.AppendByte(b'\t')
+					} else {
+						sb.AppendByte(next)
+					}
+					i += 2
+				} else if c == quote {
+					i += 1
+					closed = true
+					break
+				} else {
+					sb.AppendByte(c)
+					i += 1
+				}
+			}
+			if !closed {
+				return .Err(RedisErr.New("ERR", "Protocol error: unbalanced quotes in inline request"))
+			}
+			args.Push(sb.Build())
+		} else {
+			let start = i
+			for i < n && line[i] != b' ' && line[i] != b'\t' {
+				i += 1
+			}
+			args.Push(String.FromBytes(line[start..i]))
+		}
+	}
+	.Ok(args)
+}
+
+/// Full recursive RESP2/RESP3 value decoder enforcing `MAX_NESTING_DEPTH`, `MAX_BULK_BYTES`,
+/// and `MAX_ARRAY_LEN`. Used for protocol tests, AOF replay, and RESP3 verification.
+pub fun ParseRespValue(buf: Slice[U8], off: I64, depth: I64) -> ?struct(RespValue, I64) ! RedisErr {
+	if depth > MAX_NESTING_DEPTH {
+		return .Err(RedisErr.New("ERR", "Protocol error: RESP nesting depth exceeded (16)"))
+	}
+	let n = buf.Len()
+	if n - off < 1 {
+		return .Ok(.None)
+	}
+	let tag = buf[off]
+	let lineEnd = FindCrlf(buf, off + 1)
+	if lineEnd < 0 {
+		if n - off > MAX_INLINE_LINE {
+			return .Err(RedisErr.New("ERR", "Protocol error: oversized RESP header line"))
+		}
+		return .Ok(.None)
+	}
+	let hdr = buf[off + 1..lineEnd]
+	let nextPos = lineEnd + 2
+
+	if tag == b'+' {
+		return .Ok(.Some(.(RespValue.SimpleString(String.FromBytes(hdr)), nextPos - off)))
+	}
+	if tag == b'-' {
+		return .Ok(.Some(.(RespValue.Error(String.FromBytes(hdr)), nextPos - off)))
+	}
+	if tag == b':' {
+		match ParseStrictSignedI64(hdr) {
+			.Some(v) => return .Ok(.Some(.(RespValue.Int(v), nextPos - off)))
+			.None => return .Err(RedisErr.New("ERR", "Protocol error: invalid RESP integer"))
+		}
+	}
+	if tag == b'_' {
+		if hdr.Len() != 0 {
+			return .Err(RedisErr.New("ERR", "Protocol error: invalid RESP3 null"))
+		}
+		return .Ok(.Some(.(RespValue.Null, nextPos - off)))
+	}
+	if tag == b'#' {
+		if hdr.Len() == 1 && hdr[0] == b't' {
+			return .Ok(.Some(.(RespValue.Bool(true), nextPos - off)))
+		}
+		if hdr.Len() == 1 && hdr[0] == b'f' {
+			return .Ok(.Some(.(RespValue.Bool(false), nextPos - off)))
+		}
+		return .Err(RedisErr.New("ERR", "Protocol error: invalid RESP3 boolean"))
+	}
+	if tag == b',' {
+		let s = String.FromBytes(hdr)
+		if s == "inf" || s == "+inf" {
+			return .Ok(.Some(.(RespValue.Double(1.0e308 * 10.0), nextPos - off)))
+		}
+		if s == "-inf" {
+			return .Ok(.Some(.(RespValue.Double(-1.0e308 * 10.0), nextPos - off)))
+		}
+		match F64.Parse(s) {
+			.Some(f) => return .Ok(.Some(.(RespValue.Double(f), nextPos - off)))
+			.None => return .Err(RedisErr.New("ERR", "Protocol error: invalid RESP3 double"))
+		}
+	}
+	if tag == b'$' {
+		let blen = match ParseStrictSignedI64(hdr) {
+			.Some(v) => v
+			.None => return .Err(RedisErr.New("ERR", "Protocol error: invalid bulk string length"))
+		}
+		if blen == -1 {
+			return .Ok(.Some(.(RespValue.Null, nextPos - off)))
+		}
+		if blen < 0 || blen > MAX_BULK_BYTES {
+			return .Err(RedisErr.New("ERR", "Protocol error: bulk string exceeds MAX_BULK_BYTES"))
+		}
+		if n - nextPos < blen + 2 {
+			return .Ok(.None)
+		}
+		if buf[nextPos + blen] != b'\r' || buf[nextPos + blen + 1] != b'\n' {
+			return .Err(RedisErr.New("ERR", "Protocol error: missing CRLF after bulk payload"))
+		}
+		let s = if blen == 0 {
+			""
+		} else {
+			String.FromBytes(buf[nextPos..nextPos + blen])
+		}
+		return .Ok(.Some(.(RespValue.Bulk(s), nextPos + blen + 2 - off)))
+	}
+	if tag == b'*' || tag == b'~' || tag == b'>' {
+		let count = match ParseStrictSignedI64(hdr) {
+			.Some(v) => v
+			.None => return .Err(RedisErr.New("ERR", "Protocol error: invalid aggregate length"))
+		}
+		if count == -1 {
+			return .Ok(.Some(.(RespValue.Null, nextPos - off)))
+		}
+		if count < 0 || count > MAX_ARRAY_LEN {
+			return .Err(RedisErr.New("ERR", "Protocol error: aggregate length exceeds MAX_ARRAY_LEN"))
+		}
+		let maxPossible = (n - nextPos) / 3
+		let initCap = if count < maxPossible {
+			count
+		} else {
+			maxPossible
+		}
+		let items = List[RespValue].WithCapacity(if initCap > 0 { initCap } else { 0 })
+		var pos = nextPos
+		var i: I64 = 0
+		for i < count {
+			match try ParseRespValue(buf, pos, depth + 1) {
+				.Some(pair) => {
+					items.Push(pair.0)
+					pos += pair.1
+				}
+				.None => return .Ok(.None)
+			}
+			i += 1
+		}
+		let out = if tag == b'~' {
+			RespValue.Set(items)
+		} else if tag == b'>' {
+			RespValue.Push(items)
+		} else {
+			RespValue.Array(items)
+		}
+		return .Ok(.Some(.(out, pos - off)))
+	}
+	if tag == b'%' {
+		let pairsCount = match ParseStrictSignedI64(hdr) {
+			.Some(v) => v
+			.None => return .Err(RedisErr.New("ERR", "Protocol error: invalid map length"))
+		}
+		if pairsCount < 0 || pairsCount > MAX_ARRAY_LEN / 2 {
+			return .Err(RedisErr.New("ERR", "Protocol error: map length exceeds limit"))
+		}
+		let maxPossible = (n - nextPos) / 6
+		let initCap = if pairsCount < maxPossible {
+			pairsCount
+		} else {
+			maxPossible
+		}
+		let pairs = List[RespMapPair].WithCapacity(if initCap > 0 { initCap } else { 0 })
+		var pos = nextPos
+		var i: I64 = 0
+		for i < pairsCount {
+			let kp = match try ParseRespValue(buf, pos, depth + 1) {
+				.Some(pr) => pr
+				.None => return .Ok(.None)
+			}
+			pos += kp.1
+			let vp = match try ParseRespValue(buf, pos, depth + 1) {
+				.Some(pr) => pr
+				.None => return .Ok(.None)
+			}
+			pos += vp.1
+			pairs.Push(RespMapPair{ key: kp.0; val: vp.0 })
+			i += 1
+		}
+		return .Ok(.Some(.(RespValue.Map(pairs), pos - off)))
+	}
+	.Err(RedisErr.New("ERR", "Protocol error: unsupported RESP type prefix"))
+}

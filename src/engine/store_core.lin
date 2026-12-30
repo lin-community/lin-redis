@@ -1,0 +1,449 @@
+//! Thread-safe in-memory Redis store core: storage lifecycle, lazy & active TTL expiration,
+//! bounded LRU eviction, WATCH optimistic versions, MULTI/EXEC, and blocking key pops/reads.
+
+import lin_redis.protocol
+
+struct StoreInner {
+	data: Map[String, KeyEntry]
+	keyVersions: Map[String, I64]
+	hasKeyVersionWatch: Bool
+	maxKeys: I64
+	maxMemoryBytes: I64
+	approxMemBytes: I64
+	tick: I64
+	globalVersion: I64
+	evictionCount: I64
+	expiredCount: I64
+	commandsProcessed: I64
+	syncedCommands: I64
+	syncedEvictions: I64
+	syncedExpired: I64
+	metrics: RedisMetrics
+	registry: Map[String, CommandSpec]
+}
+
+/// Thread-safe embeddable in-memory Redis store.
+pub struct RedisStore {
+	internal inner: ^StoreInner
+	internal lock: StoreLock
+}
+
+internal fun EstimateEntryBytes(key: String, val: EntryValue) -> I64 {
+	var total = 64 + key.Len()
+	match val {
+		.Str(s) => total += s.Len()
+		.Hash(m) => total += m.Len() * 48
+		.List(l) => total += l.Len() * 32
+		.Set(s) => total += s.Len() * 32
+		.ZSet(z) => total += z.Len() * 64
+		.Stream(sr) => total += sr.Len() * 96
+	}
+	total
+}
+
+def RedisStore {
+	/// Fallible store constructor returning explicit `RedisErr` on metrics initialization failure.
+	pub fun TryNew(cfg: StoreConfig) -> RedisStore ! protocol.RedisErr {
+		let m = try RedisMetrics.TryNew()
+		let inner = box StoreInner{
+			data: [:]
+			keyVersions: [:]
+			hasKeyVersionWatch: false
+			maxKeys: cfg.maxKeys
+			maxMemoryBytes: cfg.maxMemoryBytes
+			approxMemBytes: 0
+			tick: 0
+			globalVersion: 0
+			evictionCount: 0
+			expiredCount: 0
+			commandsProcessed: 0
+			syncedCommands: 0
+			syncedEvictions: 0
+			syncedExpired: 0
+			metrics: m
+			registry: BuildCommandRegistry()
+		}
+		.Ok(RedisStore{ inner: inner; lock: StoreLock.New() })
+	}
+
+	/// Creates a new `RedisStore` with built-in Prometheus metrics.
+	/// Prefer `RedisStore.TryNew` in fallible server startup paths.
+	pub fun New(cfg: StoreConfig) -> RedisStore {
+		match RedisStore.TryNew(cfg) {
+			.Ok(s) => s
+			.Err(e) => panic ("lin-redis: builtin metrics registration failed: " + e.ToString())
+		}
+	}
+
+	internal fun SyncCountersLocked(st: ^StoreInner) {
+		let dCmd = (*st).commandsProcessed - (*st).syncedCommands
+		if dCmd > 0 {
+			_ = (*st).metrics.commandsTotal.Add(dCmd as F64)
+			(*st).syncedCommands = (*st).commandsProcessed
+		}
+		let dEvict = (*st).evictionCount - (*st).syncedEvictions
+		if dEvict > 0 {
+			_ = (*st).metrics.evictionsTotal.Add(dEvict as F64)
+			(*st).syncedEvictions = (*st).evictionCount
+		}
+		let dExp = (*st).expiredCount - (*st).syncedExpired
+		if dExp > 0 {
+			_ = (*st).metrics.expiredTotal.Add(dExp as F64)
+			(*st).syncedExpired = (*st).expiredCount
+		}
+	}
+
+	pub fun Metrics(self) -> RedisMetrics {
+		self.lock.Lock()
+		let st = self.inner
+		RedisStore.SyncCountersLocked(st)
+		let m = (*st).metrics
+		self.lock.Unlock()
+		m
+	}
+
+	pub fun RenderMetrics(self) -> String {
+		self.lock.Lock()
+		let st = self.inner
+		RedisStore.SyncCountersLocked(st)
+		(*st).metrics.keysGauge.Set((*st).data.Len() as F64)
+		var streamEntries: I64 = 0
+		for _, e in (*st).data {
+			match e.val {
+				.Stream(sr) => streamEntries += sr.Len()
+				_ => {}
+			}
+		}
+		(*st).metrics.streamEntriesGauge.Set(streamEntries as F64)
+		let txt = (*st).metrics.registry.Render()
+		self.lock.Unlock()
+		txt
+	}
+
+	pub fun Stats(self) -> struct(I64, I64, I64, I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		.((*st).data.Len(), (*st).evictionCount, (*st).expiredCount, (*st).commandsProcessed)
+	}
+
+	/// Returns current monotonic version for `key` (used by `WATCH`).
+	pub fun KeyVersion(self, key: String) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		(*st).hasKeyVersionWatch = true
+		if let .Some(v) = (*st).keyVersions.Get(key) {
+			return v
+		}
+		if let .Some(e) = (*st).data.Get(key) {
+			(*st).keyVersions.Set(key, e.version)
+			return e.version
+		}
+		0
+	}
+
+	internal fun BumpVersionLocked(st: ^StoreInner, key: String) -> I64 {
+		(*st).globalVersion += 1
+		let v = (*st).globalVersion
+		if (*st).hasKeyVersionWatch {
+			(*st).keyVersions.Set(key, v)
+		}
+		v
+	}
+
+	internal fun DeleteKeyLocked(st: ^StoreInner, key: String) -> Bool {
+		if let .Some(e) = (*st).data.Get(key) {
+			if (*st).maxMemoryBytes > 0 {
+				(*st).approxMemBytes -= e.approxBytes
+				if (*st).approxMemBytes < 0 {
+					(*st).approxMemBytes = 0
+				}
+			}
+			_ = (*st).data.Delete(key)
+			_ = RedisStore.BumpVersionLocked(st, key)
+			return true
+		}
+		false
+	}
+
+	internal fun GetLiveEntryLocked(st: ^StoreInner, key: String, nowMs: I64) -> ?KeyEntry {
+		if let .Some(e) = (*st).data.Get(key) {
+			if e.expiresAtMs > 0 && nowMs >= e.expiresAtMs {
+				_ = RedisStore.DeleteKeyLocked(st, key)
+				(*st).expiredCount += 1
+				return .None
+			}
+			if (*st).maxKeys > 0 || (*st).maxMemoryBytes > 0 {
+				(*st).tick += 1
+				var updated = e
+				updated.lastAccessTick = (*st).tick
+				(*st).data.Set(key, updated)
+				return .Some(updated)
+			}
+			return .Some(e)
+		}
+		.None
+	}
+
+	/// Evicts expired or least-recently-used keys when `maxKeys` or `maxMemoryBytes` is exceeded.
+	internal fun EnforceLimitsLocked(st: ^StoreInner, keepKey: String, nowMs: I64) {
+		var guards: I64 = 0
+		for guards < 64 {
+			let overKeys = (*st).maxKeys > 0 && (*st).data.Len() > (*st).maxKeys
+			let overMem = (*st).maxMemoryBytes > 0 && (*st).approxMemBytes > (*st).maxMemoryBytes
+			if !overKeys && !overMem {
+				break
+			}
+			if (*st).data.Len() == 0 {
+				break
+			}
+			var victim = ""
+			var minTick: I64 = 0x7FFFFFFFFFFFFFFF
+			var sampled: I64 = 0
+			for k, e in (*st).data {
+				if sampled >= 32 {
+					break
+				}
+				if k != keepKey {
+					if e.expiresAtMs > 0 && nowMs >= e.expiresAtMs {
+						victim = k
+						break
+					}
+					if e.lastAccessTick < minTick {
+						minTick = e.lastAccessTick
+						victim = k
+					}
+					sampled += 1
+				}
+			}
+			if victim.Len() == 0 {
+				break
+			}
+			_ = RedisStore.DeleteKeyLocked(st, victim)
+			(*st).evictionCount += 1
+			guards += 1
+		}
+	}
+
+	internal fun PutEntryLocked(st: ^StoreInner, key: String, val: EntryValue, expiresAtMs: I64, nowMs: I64) {
+		let ver = RedisStore.BumpVersionLocked(st, key)
+		if (*st).maxKeys == 0 && (*st).maxMemoryBytes == 0 {
+			(*st).data.Set(key, KeyEntry{
+				val: val
+				expiresAtMs: expiresAtMs
+				lastAccessTick: 0
+				version: ver
+				approxBytes: 0
+			})
+			return
+		}
+		if (*st).maxMemoryBytes > 0 {
+			if let .Some(old) = (*st).data.Get(key) {
+				(*st).approxMemBytes -= old.approxBytes
+			}
+		}
+		(*st).tick += 1
+		let bytes = if (*st).maxMemoryBytes > 0 {
+			EstimateEntryBytes(key, val)
+		} else {
+			0
+		}
+		(*st).approxMemBytes += bytes
+		(*st).data.Set(key, KeyEntry{
+			val: val
+			expiresAtMs: expiresAtMs
+			lastAccessTick: (*st).tick
+			version: ver
+			approxBytes: bytes
+		})
+		RedisStore.EnforceLimitsLocked(st, key, nowMs)
+	}
+
+	/// Periodic active TTL sweep (removes expired keys in bounded batches).
+	pub fun SweepExpired(self, nowMs: I64, maxCheck: I64) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let expiredKeys: List[String] = []
+		var checked: I64 = 0
+		for k, e in (*st).data {
+			if checked >= maxCheck {
+				break
+			}
+			if e.expiresAtMs > 0 && nowMs >= e.expiresAtMs {
+				expiredKeys.Push(k)
+			}
+			checked += 1
+		}
+		var removed: I64 = 0
+		var i: I64 = 0
+		for i < expiredKeys.Len() {
+			if RedisStore.DeleteKeyLocked(st, expiredKeys[i]) {
+				(*st).expiredCount += 1
+				removed += 1
+			}
+			i += 1
+		}
+		removed
+	}
+
+	/// Snapshots all live non-expired entries for RDB/AOF persistence.
+	pub fun SnapshotAll(self, nowMs: I64) -> List[SnapshotItem] {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		let out = List[SnapshotItem].WithCapacity((*st).data.Len())
+		for k, e in (*st).data {
+			if e.expiresAtMs == 0 || nowMs < e.expiresAtMs {
+				out.Push(SnapshotItem{ key: k; entry: e })
+			}
+		}
+		out
+	}
+
+	/// Restores a snapshot atomically (replaces current store contents).
+	pub fun RestoreAll(self, items: List[SnapshotItem], nowMs: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		(*st).data = [:]
+		(*st).approxMemBytes = 0
+		let trackMem = (*st).maxMemoryBytes > 0
+		let trackLimits = (*st).maxKeys > 0 || trackMem
+		var i: I64 = 0
+		for i < items.Len() {
+			let it = items[i]
+			if it.entry.expiresAtMs == 0 || nowMs < it.entry.expiresAtMs {
+				let ver = RedisStore.BumpVersionLocked(st, it.key)
+				if trackLimits {
+					(*st).tick += 1
+				}
+				let bytes = if trackMem {
+					EstimateEntryBytes(it.key, it.entry.val)
+				} else {
+					0
+				}
+				(*st).approxMemBytes += bytes
+				(*st).data.Set(it.key, KeyEntry{
+					val: it.entry.val
+					expiresAtMs: it.entry.expiresAtMs
+					lastAccessTick: if trackLimits { (*st).tick } else { 0 }
+					version: ver
+					approxBytes: bytes
+				})
+			}
+			i += 1
+		}
+		if trackLimits {
+			RedisStore.EnforceLimitsLocked(st, "", nowMs)
+		}
+	}
+
+	/// Executes a single Redis command atomically. Returns `(response, isWriteCommand)`.
+	pub fun Execute(self, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		self.ExecuteLocked(args, nowMs)
+	}
+
+	/// Atomically validates all `WATCH`ed key versions and executes a queued `MULTI` batch.
+	/// Returns `(RespValue.Null, [])` if any watched key changed (optimistic lock conflict!).
+	pub fun ExecMulti(
+		self,
+		watched: Map[String, I64],
+		queue: List[List[String]],
+		nowMs: I64,
+	) -> struct(protocol.RespValue, List[List[String]]) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		for k, snapVer in watched {
+			let curVer = match (*st).keyVersions.Get(k) {
+				.Some(v) => v
+				.None => match (*st).data.Get(k) {
+					.Some(e) => e.version
+					.None => 0
+				}
+			}
+			if curVer != snapVer {
+				return .(.Null, [])
+			}
+		}
+		let replies = List[protocol.RespValue].WithCapacity(queue.Len())
+		let writeCmds: List[List[String]] = []
+		var qi: I64 = 0
+		for qi < queue.Len() {
+			let res = self.ExecuteLocked(queue[qi], nowMs)
+			replies.Push(res.0)
+			if res.1 {
+				writeCmds.Push(queue[qi])
+			}
+			qi += 1
+		}
+		.(.Array(replies), writeCmds)
+	}
+
+	/// Resolves `$` IDs under store lock before entering `XREAD BLOCK` wait loop.
+	pub fun ResolveStreamIds(
+		self,
+		keys: List[String],
+		rawIds: List[String],
+		nowMs: I64,
+	) -> List[StreamId] ! protocol.RedisErr {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		self.ResolveStreamIdsLocked(keys, rawIds, nowMs)
+	}
+
+	/// Attempts non-blocking `XREAD` using pre-resolved `StreamId` thresholds.
+	pub fun TryReadStreams(
+		self,
+		keys: List[String],
+		afterIds: List[StreamId],
+		count: I64,
+		nowMs: I64,
+	) -> ?protocol.RespValue ! protocol.RedisErr {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		self.ReadStreamsLocked(keys, afterIds, count, nowMs)
+	}
+
+	/// Atomically attempts to pop one element from the first non-empty list in `keys`
+	/// (left-to-right priority for `BLPOP` / `BRPOP`).
+	pub fun TryPopListKeys(
+		self,
+		keys: List[String],
+		fromLeft: Bool,
+		nowMs: I64,
+	) -> ?struct(String, String) ! protocol.RedisErr {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.inner
+		var i: I64 = 0
+		for i < keys.Len() {
+			let key = keys[i]
+			if let .Some(e) = RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				let dq = match e.val {
+					.List(l) => l
+					_ => return .Err(protocol.RedisErr.New("WRONGTYPE", "Operation against a key holding the wrong kind of value"))
+				}
+				let item = if fromLeft {
+					dq.PopLeft()
+				} else {
+					dq.PopRight()
+				}
+				if let .Some(val) = item {
+					if dq.Len() == 0 {
+						_ = RedisStore.DeleteKeyLocked(st, key)
+					} else {
+						RedisStore.PutEntryLocked(st, key, .List(dq), e.expiresAtMs, nowMs)
+					}
+					return .Ok(.Some(.(key, val)))
+				}
+			}
+			i += 1
+		}
+		.Ok(.None)
+	}
+}

@@ -1,0 +1,203 @@
+//! List data-structure commands (`LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LLEN`, `LINDEX`,
+//! `LSET`, `LRANGE`, `LTRIM`).
+
+import lin_redis.protocol
+
+internal fun RegisterListCommands(reg: Map[String, CommandSpec]) {
+	let spec = CommandSpec{ exec: (s, cmd, args, now) => s.CmdListLocked(cmd, args, now) }
+	reg.Set("LPUSH", spec)
+	reg.Set("RPUSH", spec)
+	reg.Set("LPOP", spec)
+	reg.Set("RPOP", spec)
+	reg.Set("LLEN", spec)
+	reg.Set("LINDEX", spec)
+	reg.Set("LSET", spec)
+	reg.Set("LRANGE", spec)
+	reg.Set("LTRIM", spec)
+}
+
+def RedisStore {
+	internal fun CmdListLocked(self, cmd: String, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() < 2 {
+			return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+		}
+		let key = args[1]
+		if cmd == "LPUSH" || cmd == "RPUSH" {
+			if args.Len() < 3 {
+				return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+			}
+			var expMs: I64 = 0
+			let dq = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => ListDeque.New()
+				.Some(e) => {
+					expMs = e.expiresAtMs
+					match e.val {
+						.List(l) => l
+						_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+					}
+				}
+			}
+			var i: I64 = 2
+			for i < args.Len() {
+				if cmd == "LPUSH" {
+					dq.PushLeft(args[i])
+				} else {
+					dq.PushRight(args[i])
+				}
+				i += 1
+			}
+			RedisStore.PutEntryLocked(st, key, .List(dq), expMs, nowMs)
+			return .(.Int(dq.Len()), true)
+		}
+		if cmd == "LPOP" || cmd == "RPOP" {
+			let e = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.Some(v) => v
+				.None => return .(.Null, false)
+			}
+			let dq = match e.val {
+				.List(l) => l
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			if args.Len() == 3 {
+				let cnt = match I64.Parse(args[2]) {
+					.Some(n) => if n >= 0 {
+						n
+					} else {
+						return .(.Error("ERR value is out of range, must be positive"), false)
+					}
+					.None => return .(.Error("ERR value is not an integer or out of range"), false)
+				}
+				let out: List[protocol.RespValue] = []
+				var k: I64 = 0
+				for k < cnt {
+					let item = if cmd == "LPOP" {
+						dq.PopLeft()
+					} else {
+						dq.PopRight()
+					}
+					match item {
+						.Some(s) => out.Push(.Bulk(s))
+						.None => break
+					}
+					k += 1
+				}
+				if dq.Len() == 0 {
+					_ = RedisStore.DeleteKeyLocked(st, key)
+				} else {
+					RedisStore.PutEntryLocked(st, key, .List(dq), e.expiresAtMs, nowMs)
+				}
+				return .(.Array(out), out.Len() > 0)
+			}
+			let item = if cmd == "LPOP" {
+				dq.PopLeft()
+			} else {
+				dq.PopRight()
+			}
+			match item {
+				.Some(s) => {
+					if dq.Len() == 0 {
+						_ = RedisStore.DeleteKeyLocked(st, key)
+					} else {
+						RedisStore.PutEntryLocked(st, key, .List(dq), e.expiresAtMs, nowMs)
+					}
+					return .(.Bulk(s), true)
+				}
+				.None => return .(.Null, false)
+			}
+		}
+		if cmd == "LLEN" {
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Int(0), false)
+				.Some(e) => match e.val {
+					.List(l) => .(.Int(l.Len()), false)
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "LINDEX" {
+			if args.Len() != 3 {
+				return .(.Error("ERR wrong number of arguments for 'lindex' command"), false)
+			}
+			let idx = match I64.Parse(args[2]) {
+				.Some(v) => v
+				.None => return .(.Error("ERR value is not an integer or out of range"), false)
+			}
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Null, false)
+				.Some(e) => match e.val {
+					.List(l) => match l.Get(idx) {
+						.Some(s) => .(.Bulk(s), false)
+						.None => .(.Null, false)
+					}
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "LSET" {
+			if args.Len() != 4 {
+				return .(.Error("ERR wrong number of arguments for 'lset' command"), false)
+			}
+			let idx = match I64.Parse(args[2]) {
+				.Some(v) => v
+				.None => return .(.Error("ERR value is not an integer or out of range"), false)
+			}
+			let e = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.Some(v) => v
+				.None => return .(.Error("ERR no such key"), false)
+			}
+			let dq = match e.val {
+				.List(l) => l
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			if !dq.Set(idx, args[3]) {
+				return .(.Error("ERR index out of range"), false)
+			}
+			RedisStore.PutEntryLocked(st, key, .List(dq), e.expiresAtMs, nowMs)
+			return .(.SimpleString("OK"), true)
+		}
+		if cmd == "LRANGE" || cmd == "LTRIM" {
+			if args.Len() != 4 {
+				return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+			}
+			let s0 = match I64.Parse(args[2]) {
+				.Some(v) => v
+				.None => return .(.Error("ERR value is not an integer or out of range"), false)
+			}
+			let e0 = match I64.Parse(args[3]) {
+				.Some(v) => v
+				.None => return .(.Error("ERR value is not an integer or out of range"), false)
+			}
+			let e = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.Some(v) => v
+				.None => return .(if cmd == "LTRIM" {
+					.SimpleString("OK")
+				} else {
+					.Array([])
+				}, false)
+			}
+			let dq = match e.val {
+				.List(l) => l
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			if cmd == "LTRIM" {
+				dq.Trim(s0, e0)
+				if dq.Len() == 0 {
+					_ = RedisStore.DeleteKeyLocked(st, key)
+				} else {
+					RedisStore.PutEntryLocked(st, key, .List(dq), e.expiresAtMs, nowMs)
+				}
+				return .(.SimpleString("OK"), true)
+			}
+			let items = dq.Range(s0, e0)
+			let out = List[protocol.RespValue].WithCapacity(items.Len())
+			var i: I64 = 0
+			for i < items.Len() {
+				out.Push(.Bulk(items[i]))
+				i += 1
+			}
+			return .(.Array(out), false)
+		}
+		.(.Error("ERR unknown command '" + args[0] + "'"), false)
+	}
+}

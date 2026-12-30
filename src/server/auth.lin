@@ -1,0 +1,88 @@
+//! Constant-time `AUTH` password verification and bounded per-IP brute-force rate limiter.
+
+import lin_redis.engine
+import std.crypto
+
+pub const MAX_AUTH_FAILS_PER_WINDOW: I64 = 10
+pub const AUTH_WINDOW_MS: I64 = 10_000
+pub const MAX_TRACKED_AUTH_IPS: I64 = 4096
+
+/// Constant-time password verifier using `std.crypto.ConstantTimeEq` and `std.crypto.Zeroize()`.
+/// Does NOT early-return on length mismatch (runs constant-time compare against dummy buffer).
+pub fun VerifyAuthPassword(provided: String, expected: String) -> Bool {
+	let pRaw = provided.Bytes()
+	let eRaw = expected.Bytes()
+	let pBuf = List[U8].WithCapacity(pRaw.Len())
+	if pRaw.Len() > 0 {
+		pBuf.AppendSlice(pRaw)
+	}
+	defer crypto.Zeroize(pBuf.AsSlice())
+	let eBuf = List[U8].WithCapacity(eRaw.Len())
+	if eRaw.Len() > 0 {
+		eBuf.AppendSlice(eRaw)
+	}
+	defer crypto.Zeroize(eBuf.AsSlice())
+
+	if pBuf.Len() != eBuf.Len() {
+		// Still execute constant-time compare of equal length to avoid timing oracle.
+		let dummy = List[U8].WithCapacity(eBuf.Len())
+		var i: I64 = 0
+		for i < eBuf.Len() {
+			dummy.Push(0u8)
+			i += 1
+		}
+		_ = crypto.ConstantTimeEq(dummy.AsSlice(), eBuf.AsSlice())
+		return false
+	}
+	crypto.ConstantTimeEq(pBuf.AsSlice(), eBuf.AsSlice())
+}
+
+struct AuthFailBucket {
+	windowStartMs: I64
+	fails: I64
+}
+
+/// Bounded per-IP failed AUTH attempt rate limiter against password brute-forcing.
+pub struct AuthRateLimiter {
+	internal buckets: ^Map[String, AuthFailBucket]
+	internal lock: engine.StoreLock
+}
+
+def AuthRateLimiter {
+	pub fun New() -> AuthRateLimiter {
+		let m: Map[String, AuthFailBucket] = [:]
+		AuthRateLimiter{ buckets: box m; lock: engine.StoreLock.New() }
+	}
+
+	pub fun IsBlocked(self, ip: String, nowMs: I64) -> Bool {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if let .Some(b) = (*self.buckets).Get(ip) {
+			if nowMs - b.windowStartMs <= AUTH_WINDOW_MS && b.fails >= MAX_AUTH_FAILS_PER_WINDOW {
+				return true
+			}
+		}
+		false
+	}
+
+	pub fun RecordFailure(self, ip: String, nowMs: I64) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if (*self.buckets).Len() >= MAX_TRACKED_AUTH_IPS && !(*self.buckets).Has(ip) {
+			*self.buckets = [:]
+		}
+		if let .Some(b) = (*self.buckets).Get(ip) {
+			if nowMs - b.windowStartMs <= AUTH_WINDOW_MS {
+				(*self.buckets).Set(ip, AuthFailBucket{ windowStartMs: b.windowStartMs; fails: b.fails + 1 })
+				return
+			}
+		}
+		(*self.buckets).Set(ip, AuthFailBucket{ windowStartMs: nowMs; fails: 1 })
+	}
+
+	pub fun ResetIp(self, ip: String) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		_ = (*self.buckets).Delete(ip)
+	}
+}

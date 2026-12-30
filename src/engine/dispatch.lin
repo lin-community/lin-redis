@@ -1,0 +1,177 @@
+//! Strategy/Registry command dispatch for `RedisStore` with zero-allocation hot-verb fast path.
+
+import lin_redis.protocol
+import std.strings
+
+/// Strategy entry registered in `RedisStore`'s O(1) command dispatch table.
+internal struct CommandSpec {
+	exec: (RedisStore, String, List[String], I64) -> struct(protocol.RespValue, Bool)
+}
+
+internal fun RegCmd(
+	reg: Map[String, CommandSpec],
+	name: String,
+	exec: (RedisStore, String, List[String], I64) -> struct(protocol.RespValue, Bool),
+) {
+	reg.Set(name, CommandSpec{ exec: exec })
+}
+
+/// Builds the canonical O(1) command dispatch table replacing the monolithic `else-if` chain.
+internal fun BuildCommandRegistry() -> Map[String, CommandSpec] {
+	let reg: Map[String, CommandSpec] = [:]
+	RegisterStringCommands(reg)
+	RegisterKeyCommands(reg)
+	RegisterHashCommands(reg)
+	RegisterListCommands(reg)
+	RegisterSetCommands(reg)
+	RegisterZSetCommands(reg)
+	RegisterStreamCommands(reg)
+	reg
+}
+
+def RedisStore {
+	internal fun ExecuteLocked(self, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() == 0 {
+			return .(.Error("ERR empty command"), false)
+		}
+		(*st).commandsProcessed += 1
+
+		// Zero-alloc ASCII case-insensitive hot-path dispatch (no `ToAsciiUpper()` heap alloc!)
+		let rawCmd = args[0]
+		let cmdLen = rawCmd.Len()
+		if cmdLen == 3 {
+			let c0 = rawCmd.ByteAt(0) & 0xDFu8
+			let c1 = rawCmd.ByteAt(1) & 0xDFu8
+			let c2 = rawCmd.ByteAt(2) & 0xDFu8
+			if c0 == b'G' && c1 == b'E' && c2 == b'T' {
+				if args.Len() != 2 {
+					return .(.Error("ERR wrong number of arguments for 'get' command"), false)
+				}
+				return match RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+					.None => .(.Null, false)
+					.Some(e) => match e.val {
+						.Str(s) => .(.Bulk(s), false)
+						_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+					}
+				}
+			}
+			if c0 == b'S' && c1 == b'E' && c2 == b'T' {
+				if args.Len() == 3 {
+					RedisStore.PutEntryLocked(st, args[1], .Str(args[2]), 0, nowMs)
+					return .(.SimpleString("OK"), true)
+				}
+				return self.CmdSetLocked(args, nowMs)
+			}
+			if c0 == b'D' && c1 == b'E' && c2 == b'L' {
+				return self.CmdDelLocked("DEL", args, nowMs)
+			}
+			if c0 == b'T' && c1 == b'T' && c2 == b'L' {
+				return self.CmdTtlLocked("TTL", args, nowMs)
+			}
+		} else if cmdLen == 4 {
+			let c0 = rawCmd.ByteAt(0) & 0xDFu8
+			let c1 = rawCmd.ByteAt(1) & 0xDFu8
+			let c2 = rawCmd.ByteAt(2) & 0xDFu8
+			let c3 = rawCmd.ByteAt(3) & 0xDFu8
+			if c0 == b'H' && c1 == b'G' && c2 == b'E' && c3 == b'T' {
+				if args.Len() == 3 {
+					return match RedisStore.GetLiveEntryLocked(st, args[1], nowMs) {
+						.None => .(.Null, false)
+						.Some(e) => match e.val {
+							.Hash(hm) => match hm.Get(args[2]) {
+								.Some(v) => .(.Bulk(v), false)
+								.None => .(.Null, false)
+							}
+							_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+						}
+					}
+				}
+				return self.CmdHashLocked("HGET", args, nowMs)
+			}
+			if c0 == b'H' && c1 == b'S' && c2 == b'E' && c3 == b'T' {
+				return self.CmdHSetFastLocked("HSET", args, nowMs)
+			}
+			if c0 == b'P' && c1 == b'I' && c2 == b'N' && c3 == b'G' {
+				return self.CmdPingLocked("PING", args, nowMs)
+			}
+			if c0 == b'I' && c1 == b'N' && c2 == b'C' && c3 == b'R' {
+				return self.CmdIncrDecrLocked("INCR", args, nowMs)
+			}
+			if c0 == b'D' && c1 == b'E' && c2 == b'C' && c3 == b'R' {
+				return self.CmdIncrDecrLocked("DECR", args, nowMs)
+			}
+			if c0 == b'R' && c1 == b'P' && c2 == b'O' && c3 == b'P' {
+				return self.CmdListLocked("RPOP", args, nowMs)
+			}
+			if c0 == b'L' && c1 == b'P' && c2 == b'O' && c3 == b'P' {
+				return self.CmdListLocked("LPOP", args, nowMs)
+			}
+		} else if cmdLen == 5 {
+			let c0 = rawCmd.ByteAt(0) & 0xDFu8
+			let c1 = rawCmd.ByteAt(1) & 0xDFu8
+			let c2 = rawCmd.ByteAt(2) & 0xDFu8
+			let c3 = rawCmd.ByteAt(3) & 0xDFu8
+			let c4 = rawCmd.ByteAt(4) & 0xDFu8
+			if c0 == b'L' && c1 == b'P' && c2 == b'U' && c3 == b'S' && c4 == b'H' {
+				return self.CmdListLocked("LPUSH", args, nowMs)
+			}
+			if c0 == b'R' && c1 == b'P' && c2 == b'U' && c3 == b'S' && c4 == b'H' {
+				return self.CmdListLocked("RPUSH", args, nowMs)
+			}
+		}
+
+		// O(1) Strategy Registry lookup for all remaining Redis commands.
+		let cmd = rawCmd.ToAsciiUpper()
+		match (*st).registry.Get(cmd) {
+			.Some(spec) => spec.exec(self, cmd, args, nowMs)
+			.None => .(.Error("ERR unknown command '" + args[0] + "'"), false)
+		}
+	}
+}
+
+/// Returns `true` if `cmd` (already uppercased) mutates store state (used for replica `READONLY` guard).
+pub fun IsMutatingRedisCommand(cmd: String) -> Bool {
+	let n = cmd.Len()
+	if n < 3 || n > 11 {
+		return false
+	}
+	let b0 = cmd.ByteAt(0)
+	if b0 == b'S' {
+		return cmd == "SET" || cmd == "SETEX" || cmd == "SETNX" || cmd == "SADD" || cmd == "SREM" || cmd == "SPOP"
+	}
+	if b0 == b'H' {
+		return cmd == "HSET" || cmd == "HMSET" || cmd == "HDEL" || cmd == "HINCRBY"
+	}
+	if b0 == b'L' {
+		return cmd == "LPUSH" || cmd == "LPOP" || cmd == "LSET" || cmd == "LTRIM"
+	}
+	if b0 == b'R' {
+		return cmd == "RPUSH" || cmd == "RPOP" || cmd == "RENAME"
+	}
+	if b0 == b'Z' {
+		return cmd == "ZADD" || cmd == "ZREM" || cmd == "ZINCRBY" || cmd == "ZPOPMIN" || cmd == "ZPOPMAX"
+	}
+	if b0 == b'X' {
+		return cmd == "XADD" || cmd == "XDEL" || cmd == "XTRIM"
+	}
+	if b0 == b'D' {
+		return cmd == "DEL" || cmd == "DECR" || cmd == "DECRBY"
+	}
+	if b0 == b'I' {
+		return cmd == "INCR" || cmd == "INCRBY" || cmd == "INCRBYFLOAT"
+	}
+	if b0 == b'E' {
+		return cmd == "EXPIRE" || cmd == "EXPIREAT"
+	}
+	if b0 == b'P' {
+		return cmd == "PSETEX" || cmd == "PEXPIRE" || cmd == "PEXPIREAT" || cmd == "PERSIST"
+	}
+	if b0 == b'B' {
+		return cmd == "BLPOP" || cmd == "BRPOP"
+	}
+	if b0 == b'F' {
+		return cmd == "FLUSHDB" || cmd == "FLUSHALL"
+	}
+	cmd == "MSET" || cmd == "APPEND" || cmd == "UNLINK"
+}

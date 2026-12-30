@@ -1,0 +1,241 @@
+//! Hash data-structure commands (`HSET`, `HMSET`, `HGET`, `HMGET`, `HDEL`, `HEXISTS`,
+//! `HLEN`, `HGETALL`, `HKEYS`, `HVALS`, `HINCRBY`).
+
+import lin_redis.protocol
+
+internal fun RegisterHashCommands(reg: Map[String, CommandSpec]) {
+	let spec = CommandSpec{ exec: (s, cmd, args, now) => s.CmdHashLocked(cmd, args, now) }
+	reg.Set("HSET", spec)
+	reg.Set("HMSET", spec)
+	reg.Set("HGET", spec)
+	reg.Set("HMGET", spec)
+	reg.Set("HDEL", spec)
+	reg.Set("HEXISTS", spec)
+	reg.Set("HLEN", spec)
+	reg.Set("HGETALL", spec)
+	reg.Set("HKEYS", spec)
+	reg.Set("HVALS", spec)
+	reg.Set("HINCRBY", spec)
+}
+
+def RedisStore {
+	internal fun CmdHSetFastLocked(
+		self,
+		cmd: String,
+		args: List[String],
+		nowMs: I64,
+	) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() < 4 || (args.Len() - 2) % 2 != 0 {
+			return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+		}
+		let key = args[1]
+		var expMs: I64 = 0
+		var existed = false
+		let m = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+			.None => {
+				let nm: Map[String, String] = [:]
+				nm
+			}
+			.Some(e) => {
+				expMs = e.expiresAtMs
+				existed = true
+				match e.val {
+					.Hash(hm) => hm
+					_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		let beforeLen = m.Len()
+		var i: I64 = 2
+		for i < args.Len() {
+			m.Set(args[i], args[i + 1])
+			i += 2
+		}
+		let added = m.Len() - beforeLen
+		if !existed || (*st).maxKeys > 0 || (*st).maxMemoryBytes > 0 || (*st).hasKeyVersionWatch {
+			RedisStore.PutEntryLocked(st, key, .Hash(m), expMs, nowMs)
+		} else {
+			(*st).globalVersion += 1
+		}
+		.(if cmd == "HMSET" {
+			.SimpleString("OK")
+		} else {
+			.Int(added)
+		}, true)
+	}
+
+	internal fun CmdHashLocked(self, cmd: String, args: List[String], nowMs: I64) -> struct(protocol.RespValue, Bool) {
+		let st = self.inner
+		if args.Len() < 2 {
+			return .(.Error("ERR wrong number of arguments for '" + cmd + "' command"), false)
+		}
+		let key = args[1]
+		if cmd == "HSET" || cmd == "HMSET" {
+			return self.CmdHSetFastLocked(cmd, args, nowMs)
+		}
+		if cmd == "HGET" {
+			if args.Len() != 3 {
+				return .(.Error("ERR wrong number of arguments for 'hget' command"), false)
+			}
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Null, false)
+				.Some(e) => match e.val {
+					.Hash(hm) => match hm.Get(args[2]) {
+						.Some(v) => .(.Bulk(v), false)
+						.None => .(.Null, false)
+					}
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "HMGET" {
+			if args.Len() < 3 {
+				return .(.Error("ERR wrong number of arguments for 'hmget' command"), false)
+			}
+			let out = List[protocol.RespValue].WithCapacity(args.Len() - 2)
+			match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => {
+					var i: I64 = 2
+					for i < args.Len() {
+						out.Push(.Null)
+						i += 1
+					}
+				}
+				.Some(e) => match e.val {
+					.Hash(hm) => {
+						var i: I64 = 2
+						for i < args.Len() {
+							match hm.Get(args[i]) {
+								.Some(v) => out.Push(.Bulk(v))
+								.None => out.Push(.Null)
+							}
+							i += 1
+						}
+					}
+					_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+			return .(.Array(out), false)
+		}
+		if cmd == "HDEL" {
+			if args.Len() < 3 {
+				return .(.Error("ERR wrong number of arguments for 'hdel' command"), false)
+			}
+			let e = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.Some(v) => v
+				.None => return .(.Int(0), false)
+			}
+			let hm = match e.val {
+				.Hash(m) => m
+				_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+			}
+			var removed: I64 = 0
+			var i: I64 = 2
+			for i < args.Len() {
+				if hm.Delete(args[i]) {
+					removed += 1
+				}
+				i += 1
+			}
+			if hm.Len() == 0 {
+				_ = RedisStore.DeleteKeyLocked(st, key)
+			} else if removed > 0 {
+				RedisStore.PutEntryLocked(st, key, .Hash(hm), e.expiresAtMs, nowMs)
+			}
+			return .(.Int(removed), removed > 0)
+		}
+		if cmd == "HEXISTS" {
+			if args.Len() != 3 {
+				return .(.Error("ERR wrong number of arguments for 'hexists' command"), false)
+			}
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Int(0), false)
+				.Some(e) => match e.val {
+					.Hash(hm) => .(.Int(if hm.Has(args[2]) { 1 } else { 0 }), false)
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "HLEN" {
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => .(.Int(0), false)
+				.Some(e) => match e.val {
+					.Hash(hm) => .(.Int(hm.Len()), false)
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "HGETALL" || cmd == "HKEYS" || cmd == "HVALS" {
+			return match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => if cmd == "HGETALL" {
+					.(.Map([]), false)
+				} else {
+					.(.Array([]), false)
+				}
+				.Some(e) => match e.val {
+					.Hash(hm) => {
+						if cmd == "HGETALL" {
+							let pairs = List[protocol.RespMapPair].WithCapacity(hm.Len())
+							for fk, fv in hm {
+								pairs.Push(protocol.RespMapPair{ key: .Bulk(fk); val: .Bulk(fv) })
+							}
+							return .(.Map(pairs), false)
+						}
+						let out = List[protocol.RespValue].WithCapacity(hm.Len())
+						if cmd == "HKEYS" {
+							for fk, _ in hm {
+								out.Push(.Bulk(fk))
+							}
+						} else {
+							for _, fv in hm {
+								out.Push(.Bulk(fv))
+							}
+						}
+						.(.Array(out), false)
+					}
+					_ => .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+				}
+			}
+		}
+		if cmd == "HINCRBY" {
+			if args.Len() != 4 {
+				return .(.Error("ERR wrong number of arguments for 'hincrby' command"), false)
+			}
+			let delta = match I64.Parse(args[3]) {
+				.Some(v) => v
+				.None => return .(.Error("ERR value is not an integer or out of range"), false)
+			}
+			var expMs: I64 = 0
+			let hm = match RedisStore.GetLiveEntryLocked(st, key, nowMs) {
+				.None => {
+					let nm: Map[String, String] = [:]
+					nm
+				}
+				.Some(e) => {
+					expMs = e.expiresAtMs
+					match e.val {
+						.Hash(m) => m
+						_ => return .(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"), false)
+					}
+				}
+			}
+			var cur: I64 = 0
+			if let .Some(old) = hm.Get(args[2]) {
+				cur = match I64.Parse(old) {
+					.Some(n) => n
+					.None => return .(.Error("ERR hash value is not an integer"), false)
+				}
+			}
+			if (delta > 0 && cur > 9223372036854775807 - delta) ||
+					(delta < 0 && cur < -9223372036854775807 - 1 - delta) {
+				return .(.Error("ERR increment or decrement would overflow"), false)
+			}
+			let next = cur + delta
+			hm.Set(args[2], next.ToString())
+			RedisStore.PutEntryLocked(st, key, .Hash(hm), expMs, nowMs)
+			return .(.Int(next), true)
+		}
+		.(.Error("ERR unknown command '" + args[0] + "'"), false)
+	}
+}

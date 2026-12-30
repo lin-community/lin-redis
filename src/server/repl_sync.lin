@@ -1,0 +1,403 @@
+//! Master-side PSYNC streaming handler and Replica-side incremental sync & ACK heartbeat loop
+//! supporting both plaintext TCP and TLS 1.3 (+mTLS) inter-node replication links.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_redis.engine
+import lin_redis.protocol
+import lin_redis.transport
+import core.atomic
+import std.net
+import std.strings
+import std.time
+import tls
+
+internal fun HandlePsyncReplicaStream(
+	srv: RedisServer,
+	var conn: transport.RedisConn,
+	reqReplId: String,
+	reqOffset: I64,
+	peerIp: String,
+	listenPort: I64,
+) {
+	let ps = srv.repl.RegisterPsync(reqReplId, reqOffset, peerIp, listenPort)
+	let canContinue = ps.0
+	let replId = ps.1
+	let curOff = ps.2
+	let delta = ps.3
+	let link = ps.4
+	defer srv.repl.UnregisterReplica((*link).id)
+
+	if canContinue {
+		let hdr = "+CONTINUE " + replId + "\r\n"
+		if !conn.WriteAll(hdr.Bytes()) {
+			return
+		}
+		if delta.Len() > 0 && !conn.WriteAll(delta.AsSlice()) {
+			return
+		}
+		srv.obs.RecordSpan("redis.replication.psync", "mode", "continue", true)
+	} else {
+		let rdb = engine.EncodeRdbBytes(srv.store, engine.NowMillis())
+		let hdr = "+FULLRESYNC " + replId + " " + curOff.ToString() + "\r\n$" + rdb.Len().ToString() + "\r\n"
+		if !conn.WriteAll(hdr.Bytes()) {
+			return
+		}
+		if rdb.Len() > 0 && !conn.WriteAll(rdb.AsSlice()) {
+			return
+		}
+		srv.obs.RecordSpan("redis.replication.psync", "mode", "fullresync", true)
+	}
+
+	// Background reader coroutine consuming replica `REPLCONF ACK <offset>` heartbeats.
+	let ackConn = conn
+	let ackLink = link
+	let ackSrv = srv
+	_ = spawn {
+		let rc = ackConn
+		rc.ConfigureTimeouts(500, 10000)
+		let buf = List[U8].WithCapacity(1024)
+		var pos: I64 = 0
+		let ackArgs = List[String].WithCapacity(4)
+		for !(*ackSrv.stopped).Load() && !(*(*ackLink).closed).Load() {
+			match rc.ReadInto(buf, 4096) {
+				.Ok(n) => {
+					if n <= 0 {
+						(*(*ackLink).closed).Store(true)
+						(*ackLink).inbox.Close()
+						return
+					}
+					for pos < buf.Len() {
+						match protocol.ParseCommandFrameInto(buf.AsSlice(), pos, ackArgs) {
+							.Ok(.Some(consumed)) => {
+								pos += consumed
+								if ackArgs.Len() >= 3 &&
+										ackArgs[0].ToAsciiUpper() == "REPLCONF" &&
+										ackArgs[1].ToAsciiUpper() == "ACK" {
+									if let .Some(off) = I64.Parse(ackArgs[2]) {
+										ackSrv.repl.UpdateReplicaAck(ackLink, off)
+									}
+								}
+							}
+							_ => break
+						}
+					}
+					pos = CompactRxBuf(buf, pos)
+				}
+				.Err(errStr) => {
+					if !IsReplReadTimeout(errStr) {
+						(*(*ackLink).closed).Store(true)
+						(*ackLink).inbox.Close()
+						return
+					}
+				}
+			}
+		}
+	}
+
+	// Drain live propagated RESP write frames to the replica!
+	let inbox = (*link).inbox
+	for !(*srv.stopped).Load() && !(*(*link).closed).Load() {
+		match inbox.RecvTimeoutMs(200) {
+			.Ok(frame) => {
+				if frame.Len() > 0 && !conn.WriteAll(frame.AsSlice()) {
+					return
+				}
+			}
+			.Empty => {}
+			.Closed => return
+		}
+	}
+}
+
+internal fun IsReplReadTimeout(errStr: String) -> Bool {
+	let lo = errStr.ToAsciiLower()
+	lo.Contains("timed out") || lo.Contains("timeout") || lo.Contains("would block") || lo.Contains("again")
+}
+
+fun ReadLineFromReplConn(
+	var conn: transport.RedisConn,
+	buf: List[U8],
+	var pos: I64,
+	stopFlag: ^atomic.Bool,
+	srvStopped: ^atomic.Bool,
+) -> ?String {
+	for !(*stopFlag).Load() && !(*srvStopped).Load() {
+		let crlf = protocol.FindCrlf(buf.AsSlice(), pos)
+		if crlf >= 0 {
+			let line = String.FromBytes(buf.AsSlice()[pos..crlf])
+			pos = crlf + 2
+			return .Some(line)
+		}
+		if buf.Len() - pos > protocol.MAX_INLINE_LINE {
+			return .None
+		}
+		match conn.ReadInto(buf, 65536) {
+			.Ok(n) => if n <= 0 {
+				return .None
+			}
+			.Err(e) => if (*stopFlag).Load() || (*srvStopped).Load() || !IsReplReadTimeout(e) {
+				return .None
+			}
+		}
+	}
+	.None
+}
+
+fun ReadExactFromReplConn(
+	var conn: transport.RedisConn,
+	buf: List[U8],
+	var pos: I64,
+	need: I64,
+	stopFlag: ^atomic.Bool,
+	srvStopped: ^atomic.Bool,
+) -> ?List[U8] {
+	if need < 0 || need > engine.MAX_RDB_RAW_BYTES {
+		return .None
+	}
+	for buf.Len() - pos < need {
+		if (*stopFlag).Load() || (*srvStopped).Load() {
+			return .None
+		}
+		match conn.ReadInto(buf, 65536) {
+			.Ok(n) => if n <= 0 {
+				return .None
+			}
+			.Err(e) => if !IsReplReadTimeout(e) {
+				return .None
+			}
+		}
+	}
+	let out = List[U8].WithCapacity(need)
+	if need > 0 {
+		out.AppendSlice(buf.AsSlice()[pos..pos + need])
+	}
+	pos += need
+	.Some(out)
+}
+
+fun SendReplConfAckConn(var conn: transport.RedisConn, offset: I64) -> Bool {
+	let wire = List[U8].WithCapacity(48)
+	protocol.EncodeCommandInto(wire, ["REPLCONF", "ACK", offset.ToString()])
+	conn.WriteAll(wire.AsSlice())
+}
+
+fun DialReplicationPrimary(srv: RedisServer, host: String, port: I64) -> ?transport.RedisConn {
+	if srv.config.replTls.enabled {
+		let cliCfg = match srv.config.replTls.BuildValidatedClientConfig(host) {
+			.Ok(c) => c
+			.Err(_) => return .None
+		}
+		match tls.TlsClient.Connect(host, port, cliCfg) {
+			.Ok(ts) => {
+				srv.obs.RecordSpan("redis.replication.tls_connect", "tls.version", "1.3", true)
+				return .Some(.Tls(ts))
+			}
+			.Err(_) => {
+				srv.obs.RecordSpan("redis.replication.tls_connect", "tls.version", "1.3", false)
+				return .None
+			}
+		}
+	}
+	let addrStr = host + ":" + port.ToString()
+	let sa = match net.SocketAddr.Parse(addrStr) {
+		.Some(a) => a
+		.None => return .None
+	}
+	match net.TcpStream.Connect(sa) {
+		.Ok(s) => .Some(.Plain(s))
+		.Err(_) => .None
+	}
+}
+
+internal fun RunReplicaSyncLoop(srv: RedisServer, host: String, port: I64, stopFlag: ^atomic.Bool) {
+	var knownReplId = "?"
+	var knownOffset: I64 = -1
+
+	for !(*stopFlag).Load() && !(*srv.stopped).Load() {
+		var conn = match DialReplicationPrimary(srv, host, port) {
+			.Some(c) => c
+			.None => {
+				srv.repl.SetReplicaSyncState("down", "", -1)
+				time.SleepMillis(100)
+				continue
+			}
+		}
+		conn.ConfigureTimeouts(250, 5000)
+
+		let buf = List[U8].WithCapacity(16384)
+		var pos: I64 = 0
+		var hsOk = true
+
+		// 1. Optional master AUTH
+		if srv.config.masterAuth.Len() > 0 {
+			let authWire = List[U8].WithCapacity(64)
+			protocol.EncodeCommandInto(authWire, ["AUTH", srv.config.masterAuth])
+			if !conn.WriteAll(authWire.AsSlice()) {
+				hsOk = false
+			} else {
+				match ReadLineFromReplConn(var conn, buf, var pos, stopFlag, srv.stopped) {
+					.Some(ln) => if !ln.StartsWith("+OK") {
+						hsOk = false
+					}
+					.None => hsOk = false
+				}
+			}
+		}
+
+		// 2. REPLCONF listening-port
+		if hsOk {
+			let listenPort = if srv.Port() > 0u16 {
+				srv.Port() as I64
+			} else {
+				srv.TlsPort() as I64
+			}
+			let rcWire = List[U8].WithCapacity(64)
+			protocol.EncodeCommandInto(rcWire, ["REPLCONF", "listening-port", listenPort.ToString()])
+			if !conn.WriteAll(rcWire.AsSlice()) {
+				hsOk = false
+			} else {
+				match ReadLineFromReplConn(var conn, buf, var pos, stopFlag, srv.stopped) {
+					.Some(ln) => if !ln.StartsWith("+OK") {
+						hsOk = false
+					}
+					.None => hsOk = false
+				}
+			}
+		}
+
+		// 3. PSYNC <replid> <offset>
+		if hsOk {
+			let psWire = List[U8].WithCapacity(64)
+			protocol.EncodeCommandInto(psWire, ["PSYNC", knownReplId, knownOffset.ToString()])
+			if !conn.WriteAll(psWire.AsSlice()) {
+				hsOk = false
+			}
+		}
+
+		if hsOk {
+			match ReadLineFromReplConn(var conn, buf, var pos, stopFlag, srv.stopped) {
+				.Some(hdr) => {
+					if hdr.StartsWith("+FULLRESYNC ") {
+						let parts = hdr.Slice(12, hdr.Len()).Split(" ")
+						if parts.Len() >= 2 {
+							knownReplId = parts[0]
+							knownOffset = match I64.Parse(parts[1]) {
+								.Some(v) => v
+								.None => 0
+							}
+							match ReadLineFromReplConn(var conn, buf, var pos, stopFlag, srv.stopped) {
+								.Some(lenLine) => {
+									if lenLine.StartsWith("$") {
+										let rdbLen = match I64.Parse(lenLine.Slice(1, lenLine.Len())) {
+											.Some(n) => n
+											.None => -1
+										}
+										match ReadExactFromReplConn(var conn, buf, var pos, rdbLen, stopFlag, srv.stopped) {
+											.Some(rdbBytes) => {
+												if (*stopFlag).Load() || (*srv.stopped).Load() {
+													hsOk = false
+												} else {
+													match engine.DecodeRdbBytes(
+														srv.store,
+														rdbBytes.AsSlice(),
+														engine.NowMillis(),
+													) {
+														.Ok(_) => {
+															srv.repl.SetReplicaSyncState("up", knownReplId, knownOffset)
+															_ = SendReplConfAckConn(var conn, knownOffset)
+														}
+														.Err(_) => hsOk = false
+													}
+												}
+											}
+											.None => hsOk = false
+										}
+									} else {
+										hsOk = false
+									}
+								}
+								.None => hsOk = false
+							}
+						} else {
+							hsOk = false
+						}
+					} else if hdr.StartsWith("+CONTINUE") {
+						srv.repl.SetReplicaSyncState("up", knownReplId, knownOffset)
+						_ = SendReplConfAckConn(var conn, knownOffset)
+					} else {
+						hsOk = false
+					}
+				}
+				.None => hsOk = false
+			}
+		}
+
+		// 4. Incremental RESP command replication loop + periodic ACK heartbeats
+		if hsOk {
+			let cmdArgs = List[String].WithCapacity(8)
+			var lastAckMs = engine.NowMillis()
+			for !(*stopFlag).Load() && !(*srv.stopped).Load() {
+				var appliedAny = false
+				for pos < buf.Len() {
+					if (*stopFlag).Load() || (*srv.stopped).Load() {
+						hsOk = false
+						break
+					}
+					match protocol.ParseCommandFrameInto(buf.AsSlice(), pos, cmdArgs) {
+						.Ok(.Some(consumed)) => {
+							pos += consumed
+							appliedAny = true
+							if cmdArgs.Len() > 0 && !(*stopFlag).Load() {
+								let cp = List[String].WithCapacity(cmdArgs.Len())
+								var ci: I64 = 0
+								for ci < cmdArgs.Len() {
+									cp.Push(cmdArgs[ci])
+									ci += 1
+								}
+								let res = srv.store.Execute(cp, engine.NowMillis())
+								if res.1 {
+									if srv.config.enableAof {
+										srv.aof.AppendCommand(cp)
+									}
+									NotifyWaitersAfterWrite(srv, cp)
+								}
+							}
+							knownOffset = srv.repl.AdvanceSlaveOffset(consumed)
+						}
+						.Ok(.None) => break
+						.Err(_) => {
+							hsOk = false
+							break
+						}
+					}
+				}
+				if !hsOk || (*stopFlag).Load() || (*srv.stopped).Load() {
+					break
+				}
+				pos = CompactRxBuf(buf, pos)
+				let nowMs = engine.NowMillis()
+				if appliedAny || nowMs - lastAckMs >= 1000 {
+					if !SendReplConfAckConn(var conn, knownOffset) {
+						break
+					}
+					lastAckMs = nowMs
+				}
+				match conn.ReadInto(buf, 65536) {
+					.Ok(n) => if n <= 0 {
+						break
+					}
+					.Err(e) => if !IsReplReadTimeout(e) {
+						break
+					}
+				}
+			}
+		}
+
+		conn.Close()
+		srv.repl.SetReplicaSyncState("down", "", -1)
+		if !(*stopFlag).Load() && !(*srv.stopped).Load() {
+			time.SleepMillis(100)
+		}
+	}
+}

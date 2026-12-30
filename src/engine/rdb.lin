@@ -1,4 +1,3 @@
-//! Crash-safe AOF (Append-Only File with torn-tail truncation + `BGREWRITEAOF`) and
 //! `lz4` block-compressed + `storage` `Crc32c`-verified RDB snapshots (`SAVE` / `BGSAVE`).
 
 import lin_redis.protocol
@@ -56,88 +55,95 @@ fun ReadU64Checked(data: Slice[U8], off: I64) -> U64 ! protocol.RedisErr {
 	.Ok(storage.ReadU64LE(data, off))
 }
 
-/// Serializes all live store entries into an `lz4`-compressed, dual-`Crc32c`-protected RDB blob.
-pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
-	let items = store.SnapshotAll(nowMs)
-	let raw = List[U8].WithCapacity(256 + items.Len() * 64)
-	storage.AppendU32LE(raw, items.Len() as U32)
-	var i: I64 = 0
-	for i < items.Len() {
-		let it = items[i]
-		AppendStrU32(raw, it.key)
-		storage.AppendU64LE(raw, it.entry.expiresAtMs as U64)
-		match it.entry.val {
-			.Str(s) => {
-				raw.Push(RDB_TAG_STR)
-				AppendStrU32(raw, s)
-			}
-			.Hash(hm) => {
-				raw.Push(RDB_TAG_HASH)
-				let ks = hm.Keys()
-				storage.AppendU32LE(raw, ks.Len() as U32)
-				var j: I64 = 0
-				for j < ks.Len() {
-					AppendStrU32(raw, ks[j])
-					AppendStrU32(raw, hm.GetOr(ks[j], ""))
-					j += 1
-				}
-			}
-			.List(dq) => {
-				raw.Push(RDB_TAG_LIST)
-				let elems = dq.AllItems()
-				storage.AppendU32LE(raw, elems.Len() as U32)
-				var j: I64 = 0
-				for j < elems.Len() {
-					AppendStrU32(raw, elems[j])
-					j += 1
-				}
-			}
-			.Set(sm) => {
-				raw.Push(RDB_TAG_SET)
-				let ks = sm.Keys()
-				storage.AppendU32LE(raw, ks.Len() as U32)
-				var j: I64 = 0
-				for j < ks.Len() {
-					AppendStrU32(raw, ks[j])
-					j += 1
-				}
-			}
-			.ZSet(zs) => {
-				raw.Push(RDB_TAG_ZSET)
-				let entries = zs.AllEntries()
-				storage.AppendU32LE(raw, entries.Len() as U32)
-				var j: I64 = 0
-				for j < entries.Len() {
-					AppendStrU32(raw, entries[j].member)
-					storage.AppendU64LE(raw, entries[j].score.ToBits())
-					j += 1
-				}
-			}
-			.Stream(sr) => {
-				raw.Push(RDB_TAG_STREAM)
-				let lastId = sr.LastId()
-				storage.AppendU64LE(raw, lastId.ms as U64)
-				storage.AppendU64LE(raw, lastId.seq as U64)
-				let entries = sr.AllEntries()
-				storage.AppendU32LE(raw, entries.Len() as U32)
-				var j: I64 = 0
-				for j < entries.Len() {
-					let en = entries[j]
-					storage.AppendU64LE(raw, en.id.ms as U64)
-					storage.AppendU64LE(raw, en.id.seq as U64)
-					storage.AppendU32LE(raw, en.fields.Len() as U32)
-					var fi: I64 = 0
-					for fi < en.fields.Len() {
-						AppendStrU32(raw, en.fields[fi].key)
-						AppendStrU32(raw, en.fields[fi].val)
-						fi += 1
-					}
-					j += 1
-				}
+fun WriteEntryToRdb(raw: List[U8], key: String, e: KeyEntry) {
+	AppendStrU32(raw, key)
+	storage.AppendU64LE(raw, e.expiresAtMs as U64)
+	match e.val {
+		.Str(s) => {
+			raw.Push(RDB_TAG_STR)
+			AppendStrU32(raw, s)
+		}
+		.Hash(hm) => {
+			raw.Push(RDB_TAG_HASH)
+			storage.AppendU32LE(raw, hm.Len() as U32)
+			for fk, fv in hm {
+				AppendStrU32(raw, fk)
+				AppendStrU32(raw, fv)
 			}
 		}
-		i += 1
+		.List(dq) => {
+			raw.Push(RDB_TAG_LIST)
+			let elems = dq.AllItems()
+			storage.AppendU32LE(raw, elems.Len() as U32)
+			var j: I64 = 0
+			for j < elems.Len() {
+				AppendStrU32(raw, elems[j])
+				j += 1
+			}
+		}
+		.Set(sm) => {
+			raw.Push(RDB_TAG_SET)
+			storage.AppendU32LE(raw, sm.Len() as U32)
+			for mk, _ in sm {
+				AppendStrU32(raw, mk)
+			}
+		}
+		.ZSet(zs) => {
+			raw.Push(RDB_TAG_ZSET)
+			let entries = zs.AllEntries()
+			storage.AppendU32LE(raw, entries.Len() as U32)
+			var j: I64 = 0
+			for j < entries.Len() {
+				AppendStrU32(raw, entries[j].member)
+				storage.AppendU64LE(raw, entries[j].score.ToBits())
+				j += 1
+			}
+		}
+		.Stream(sr) => {
+			raw.Push(RDB_TAG_STREAM)
+			let lastId = sr.LastId()
+			storage.AppendU64LE(raw, lastId.ms as U64)
+			storage.AppendU64LE(raw, lastId.seq as U64)
+			let entries = sr.AllEntries()
+			storage.AppendU32LE(raw, entries.Len() as U32)
+			var j: I64 = 0
+			for j < entries.Len() {
+				let en = entries[j]
+				storage.AppendU64LE(raw, en.id.ms as U64)
+				storage.AppendU64LE(raw, en.id.seq as U64)
+				storage.AppendU32LE(raw, en.fields.Len() as U32)
+				var fi: I64 = 0
+				for fi < en.fields.Len() {
+					AppendStrU32(raw, en.fields[fi].key)
+					AppendStrU32(raw, en.fields[fi].val)
+					fi += 1
+				}
+				j += 1
+			}
+		}
 	}
+}
+
+/// Serializes all live store entries into an `lz4`-compressed, dual-`Crc32c`-protected RDB blob.
+pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
+	store.lock.Lock()
+	let st = store.inner
+	let raw = List[U8].WithCapacity(256 + (*st).data.Len() * 64)
+	storage.AppendU32LE(raw, 0u32) // placeholder for live count
+	var liveCount: I64 = 0
+	for k, e in (*st).data {
+		if e.expiresAtMs == 0 || nowMs < e.expiresAtMs {
+			WriteEntryToRdb(raw, k, e)
+			liveCount += 1
+		}
+	}
+	store.lock.Unlock()
+
+	let lc = liveCount as U32
+	raw[0] = (lc & 0xFFu32) as U8
+	raw[1] = ((lc >> 8u32) & 0xFFu32) as U8
+	raw[2] = ((lc >> 16u32) & 0xFFu32) as U8
+	raw[3] = ((lc >> 24u32) & 0xFFu32) as U8
 
 	let rawSlice = raw.AsSlice()
 	let rawCrc = storage.Crc32c(rawSlice)
@@ -153,7 +159,6 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 	if comp.Len() > 0 {
 		out.AppendSlice(comp.AsSlice())
 	}
-	// Compute fileCrc over header[0..20] + compressed body[24..].
 	var fcrc = storage.Crc32cUpdate(0xFFFFFFFFu32, out.AsSlice()[0..20])
 	if out.Len() > RDB_HEADER_LEN {
 		fcrc = storage.Crc32cUpdate(fcrc, out.AsSlice()[RDB_HEADER_LEN..out.Len()])
@@ -352,235 +357,4 @@ pub fun LoadRdbFile(store: RedisStore, path: String, nowMs: I64) -> I64 ! protoc
 		.Err(e) => return .Err(protocol.RedisErr.New("ERR", "RDB read failed: " + e.ToString()))
 	}
 	DecodeRdbBytes(store, raw.AsSlice(), nowMs)
-}
-
-// --- Append-Only File (AOF) with Torn-Tail Truncation & Rewrite ---
-
-struct AofInner {
-	path: String
-	enabled: Bool
-}
-
-pub struct AofManager {
-	internal inner: ^AofInner
-	internal lock: StoreLock
-}
-
-pub fun AppendBytesToFile(path: String, data: Slice[U8]) {
-	if data.Len() == 0 {
-		return
-	}
-	let cfg = fs.OpenConfig{
-		read: false
-		write: true
-		append: true
-		create: true
-		truncate: false
-	}
-	if let .Ok(f0) = fs.File.OpenWith(path, cfg) {
-		var f = f0
-		defer f.Close()
-		var pos: I64 = 0
-		for pos < data.Len() {
-			match f.Write(data[pos..data.Len()]) {
-				.Ok(w) => {
-					if w <= 0 {
-						break
-					}
-					pos += w
-				}
-				.Err(_) => break
-			}
-		}
-	}
-}
-
-def AofManager {
-	pub fun New(path: String, enabled: Bool) -> AofManager {
-		AofManager{
-			inner: box AofInner{ path: path; enabled: enabled }
-			lock: StoreLock.New()
-		}
-	}
-
-	pub fun AppendCommand(self, args: List[String]) {
-		if !(*self.inner).enabled || args.Len() == 0 {
-			return
-		}
-		let buf = List[U8].WithCapacity(64)
-		protocol.EncodeCommandInto(buf, args)
-		self.lock.Lock()
-		defer self.lock.Unlock()
-		AppendBytesToFile((*self.inner).path, buf.AsSlice())
-	}
-
-	pub fun AppendBatch(self, cmds: List[List[String]]) {
-		if !(*self.inner).enabled || cmds.Len() == 0 {
-			return
-		}
-		let buf = List[U8].WithCapacity(cmds.Len() * 64)
-		var i: I64 = 0
-		for i < cmds.Len() {
-			protocol.EncodeCommandInto(buf, cmds[i])
-			i += 1
-		}
-		self.lock.Lock()
-		defer self.lock.Unlock()
-		AppendBytesToFile((*self.inner).path, buf.AsSlice())
-	}
-
-	/// Replays an AOF file into `store`, safely truncating any incomplete/torn trailing command
-	/// left by a hard crash (`kill -9`). Returns `(replayedCommands, truncatedTailBytes)`.
-	pub fun ReplayAndTruncate(self, store: RedisStore, nowMs: I64) -> struct(I64, I64) ! protocol.RedisErr {
-		let path = (*self.inner).path
-		if !(*self.inner).enabled || !fs.Exists(path) {
-			return .Ok(.(0, 0))
-		}
-		let raw = match fs.ReadBytes(path) {
-			.Ok(b) => b
-			.Err(e) => return .Err(protocol.RedisErr.New("ERR", "AOF read failed: " + e.ToString()))
-		}
-		let sl = raw.AsSlice()
-		var pos: I64 = 0
-		var replayed: I64 = 0
-		var validEnd: I64 = 0
-		for pos < sl.Len() {
-			// AOF entries are strictly RESP multibulk arrays (`*<count>\r\n...`);
-			// never allow inline command fallback on a corrupt/torn tail!
-			if sl[pos] != b'*' {
-				break
-			}
-			match protocol.ParseCommandFrame(sl, pos) {
-				.Ok(.Some(pair)) => {
-					if pair.0.Len() == 0 {
-						break
-					}
-					_ = store.Execute(pair.0, nowMs)
-					replayed += 1
-					pos += pair.1
-					validEnd = pos
-				}
-				.Ok(.None) => {
-					// Torn/incomplete trailing command -> stop and truncate cleanly!
-					break
-				}
-				.Err(_) => {
-					// Corrupted torn tail -> truncate to last known valid command boundary!
-					break
-				}
-			}
-		}
-		let truncated = sl.Len() - validEnd
-		if truncated > 0 {
-			self.lock.Lock()
-			defer self.lock.Unlock()
-			let clean = List[U8].WithCapacity(validEnd)
-			if validEnd > 0 {
-				clean.AppendSlice(sl[0..validEnd])
-			}
-			let tmpPath = path + ".truncate.tmp"
-			match fs.WriteBytes(tmpPath, clean.AsSlice()) {
-				.Ok(_) => _ = fs.Rename(tmpPath, path)
-				.Err(_) => _ = fs.WriteBytes(path, clean.AsSlice())
-			}
-		}
-		.Ok(.(replayed, truncated))
-	}
-
-	/// Compacts the AOF file from live store state (`REWRITEAOF` / `BGREWRITEAOF`).
-	pub fun Rewrite(self, store: RedisStore, nowMs: I64) -> I64 ! protocol.RedisErr {
-		if !(*self.inner).enabled {
-			return .Ok(0)
-		}
-		let items = store.SnapshotAll(nowMs)
-		let buf = List[U8].WithCapacity(items.Len() * 64)
-		var i: I64 = 0
-		for i < items.Len() {
-			let it = items[i]
-			match it.entry.val {
-				.Str(s) => protocol.EncodeCommandInto(buf, ["SET", it.key, s])
-				.Hash(hm) => {
-					let ks = hm.Keys()
-					if ks.Len() > 0 {
-						let args: List[String] = ["HSET", it.key]
-						var j: I64 = 0
-						for j < ks.Len() {
-							args.Push(ks[j])
-							args.Push(hm.GetOr(ks[j], ""))
-							j += 1
-						}
-						protocol.EncodeCommandInto(buf, args)
-					}
-				}
-				.List(dq) => {
-					let elems = dq.AllItems()
-					if elems.Len() > 0 {
-						let args: List[String] = ["RPUSH", it.key]
-						var j: I64 = 0
-						for j < elems.Len() {
-							args.Push(elems[j])
-							j += 1
-						}
-						protocol.EncodeCommandInto(buf, args)
-					}
-				}
-				.Set(sm) => {
-					let ks = sm.Keys()
-					if ks.Len() > 0 {
-						let args: List[String] = ["SADD", it.key]
-						var j: I64 = 0
-						for j < ks.Len() {
-							args.Push(ks[j])
-							j += 1
-						}
-						protocol.EncodeCommandInto(buf, args)
-					}
-				}
-				.ZSet(zs) => {
-					let entries = zs.AllEntries()
-					if entries.Len() > 0 {
-						let args: List[String] = ["ZADD", it.key]
-						var j: I64 = 0
-						for j < entries.Len() {
-							args.Push(protocol.FormatScore(entries[j].score))
-							args.Push(entries[j].member)
-							j += 1
-						}
-						protocol.EncodeCommandInto(buf, args)
-					}
-				}
-				.Stream(sr) => {
-					let entries = sr.AllEntries()
-					var j: I64 = 0
-					for j < entries.Len() {
-						let en = entries[j]
-						let args: List[String] = ["XADD", it.key, en.id.ToString()]
-						var fi: I64 = 0
-						for fi < en.fields.Len() {
-							args.Push(en.fields[fi].key)
-							args.Push(en.fields[fi].val)
-							fi += 1
-						}
-						protocol.EncodeCommandInto(buf, args)
-						j += 1
-					}
-				}
-			}
-			if it.entry.expiresAtMs > 0 {
-				protocol.EncodeCommandInto(buf, ["PEXPIREAT", it.key, it.entry.expiresAtMs.ToString()])
-			}
-			i += 1
-		}
-		self.lock.Lock()
-		defer self.lock.Unlock()
-		let tmp = (*self.inner).path + ".tmp"
-		match fs.WriteBytes(tmp, buf.AsSlice()) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(protocol.RedisErr.New("ERR", "AOF rewrite failed: " + e.ToString()))
-		}
-		match fs.Rename(tmp, (*self.inner).path) {
-			.Ok(_) => .Ok(items.Len())
-			.Err(e) => .Err(protocol.RedisErr.New("ERR", "AOF rewrite rename failed: " + e.ToString()))
-		}
-	}
 }

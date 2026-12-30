@@ -1,0 +1,234 @@
+//! Crash-safe Append-Only File (AOF) manager with strict RESP multibulk replay,
+//! torn-tail truncation on recovery, and atomic `BGREWRITEAOF` compaction.
+
+import lin_redis.protocol
+import std.fs
+
+struct AofInner {
+	path: String
+	enabled: Bool
+}
+
+pub struct AofManager {
+	internal inner: ^AofInner
+	internal lock: StoreLock
+}
+
+pub fun AppendBytesToFile(path: String, data: Slice[U8]) {
+	if data.Len() == 0 {
+		return
+	}
+	let cfg = fs.OpenConfig{
+		read: false
+		write: true
+		append: true
+		create: true
+		truncate: false
+	}
+	if let .Ok(f0) = fs.File.OpenWith(path, cfg) {
+		var f = f0
+		defer f.Close()
+		var pos: I64 = 0
+		for pos < data.Len() {
+			match f.Write(data[pos..data.Len()]) {
+				.Ok(w) => {
+					if w <= 0 {
+						break
+					}
+					pos += w
+				}
+				.Err(_) => break
+			}
+		}
+	}
+}
+
+def AofManager {
+	pub fun New(path: String, enabled: Bool) -> AofManager {
+		AofManager{
+			inner: box AofInner{ path: path; enabled: enabled }
+			lock: StoreLock.New()
+		}
+	}
+
+	pub fun AppendCommand(self, args: List[String]) {
+		if !(*self.inner).enabled || args.Len() == 0 {
+			return
+		}
+		let buf = List[U8].WithCapacity(64)
+		protocol.EncodeCommandInto(buf, args)
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		AppendBytesToFile((*self.inner).path, buf.AsSlice())
+	}
+
+	pub fun AppendBatch(self, cmds: List[List[String]]) {
+		if !(*self.inner).enabled || cmds.Len() == 0 {
+			return
+		}
+		let buf = List[U8].WithCapacity(cmds.Len() * 64)
+		var i: I64 = 0
+		for i < cmds.Len() {
+			protocol.EncodeCommandInto(buf, cmds[i])
+			i += 1
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		AppendBytesToFile((*self.inner).path, buf.AsSlice())
+	}
+
+	/// Replays an AOF file into `store`, safely truncating any incomplete/torn trailing command
+	/// left by a hard crash (`kill -9`). Returns `(replayedCommands, truncatedTailBytes)`.
+	pub fun ReplayAndTruncate(self, store: RedisStore, nowMs: I64) -> struct(I64, I64) ! protocol.RedisErr {
+		let path = (*self.inner).path
+		if !(*self.inner).enabled || !fs.Exists(path) {
+			return .Ok(.(0, 0))
+		}
+		let raw = match fs.ReadBytes(path) {
+			.Ok(b) => b
+			.Err(e) => return .Err(protocol.RedisErr.New("ERR", "AOF read failed: " + e.ToString()))
+		}
+		let sl = raw.AsSlice()
+		let scratch = List[String].WithCapacity(8)
+		var pos: I64 = 0
+		var replayed: I64 = 0
+		var validEnd: I64 = 0
+		for pos < sl.Len() {
+			// AOF entries are strictly RESP multibulk arrays (`*<count>\r\n...`);
+			// never allow inline command fallback on a corrupt/torn tail!
+			if sl[pos] != b'*' {
+				break
+			}
+			match protocol.ParseCommandFrameInto(sl, pos, scratch) {
+				.Ok(.Some(consumed)) => {
+					if scratch.Len() == 0 {
+						break
+					}
+					_ = store.Execute(scratch, nowMs)
+					replayed += 1
+					pos += consumed
+					validEnd = pos
+				}
+				.Ok(.None) => break
+				.Err(_) => break
+			}
+		}
+		let truncated = sl.Len() - validEnd
+		if truncated > 0 {
+			self.lock.Lock()
+			defer self.lock.Unlock()
+			let clean = List[U8].WithCapacity(validEnd)
+			if validEnd > 0 {
+				clean.AppendSlice(sl[0..validEnd])
+			}
+			let tmpPath = path + ".truncate.tmp"
+			match fs.WriteBytes(tmpPath, clean.AsSlice()) {
+				.Ok(_) => _ = fs.Rename(tmpPath, path)
+				.Err(_) => _ = fs.WriteBytes(path, clean.AsSlice())
+			}
+		}
+		.Ok(.(replayed, truncated))
+	}
+
+	/// Compacts the AOF file from live store state (`REWRITEAOF` / `BGREWRITEAOF`).
+	pub fun Rewrite(self, store: RedisStore, nowMs: I64) -> I64 ! protocol.RedisErr {
+		if !(*self.inner).enabled {
+			return .Ok(0)
+		}
+		let items = store.SnapshotAll(nowMs)
+		let buf = List[U8].WithCapacity(items.Len() * 64)
+		var i: I64 = 0
+		for i < items.Len() {
+			let it = items[i]
+			match it.entry.val {
+				.Str(s) => protocol.EncodeCommandInto(buf, ["SET", it.key, s])
+				.Hash(hm) => {
+					if hm.Len() > 0 {
+						let args = List[String].WithCapacity(2 + hm.Len() * 2)
+						args.Push("HSET")
+						args.Push(it.key)
+						for fk, fv in hm {
+							args.Push(fk)
+							args.Push(fv)
+						}
+						protocol.EncodeCommandInto(buf, args)
+					}
+				}
+				.List(dq) => {
+					let elems = dq.AllItems()
+					if elems.Len() > 0 {
+						let args = List[String].WithCapacity(2 + elems.Len())
+						args.Push("RPUSH")
+						args.Push(it.key)
+						var j: I64 = 0
+						for j < elems.Len() {
+							args.Push(elems[j])
+							j += 1
+						}
+						protocol.EncodeCommandInto(buf, args)
+					}
+				}
+				.Set(sm) => {
+					if sm.Len() > 0 {
+						let args = List[String].WithCapacity(2 + sm.Len())
+						args.Push("SADD")
+						args.Push(it.key)
+						for mk, _ in sm {
+							args.Push(mk)
+						}
+						protocol.EncodeCommandInto(buf, args)
+					}
+				}
+				.ZSet(zs) => {
+					let entries = zs.AllEntries()
+					if entries.Len() > 0 {
+						let args = List[String].WithCapacity(2 + entries.Len() * 2)
+						args.Push("ZADD")
+						args.Push(it.key)
+						var j: I64 = 0
+						for j < entries.Len() {
+							args.Push(protocol.FormatScore(entries[j].score))
+							args.Push(entries[j].member)
+							j += 1
+						}
+						protocol.EncodeCommandInto(buf, args)
+					}
+				}
+				.Stream(sr) => {
+					let entries = sr.AllEntries()
+					var j: I64 = 0
+					for j < entries.Len() {
+						let en = entries[j]
+						let args = List[String].WithCapacity(3 + en.fields.Len() * 2)
+						args.Push("XADD")
+						args.Push(it.key)
+						args.Push(en.id.ToString())
+						var fi: I64 = 0
+						for fi < en.fields.Len() {
+							args.Push(en.fields[fi].key)
+							args.Push(en.fields[fi].val)
+							fi += 1
+						}
+						protocol.EncodeCommandInto(buf, args)
+						j += 1
+					}
+				}
+			}
+			if it.entry.expiresAtMs > 0 {
+				protocol.EncodeCommandInto(buf, ["PEXPIREAT", it.key, it.entry.expiresAtMs.ToString()])
+			}
+			i += 1
+		}
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let tmp = (*self.inner).path + ".tmp"
+		match fs.WriteBytes(tmp, buf.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(protocol.RedisErr.New("ERR", "AOF rewrite failed: " + e.ToString()))
+		}
+		match fs.Rename(tmp, (*self.inner).path) {
+			.Ok(_) => .Ok(items.Len())
+			.Err(e) => .Err(protocol.RedisErr.New("ERR", "AOF rewrite rename failed: " + e.ToString()))
+		}
+	}
+}

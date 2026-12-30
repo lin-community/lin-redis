@@ -1,0 +1,407 @@
+//! Unified per-connection Redis session state & command dispatcher shared across both
+//! the `smart-socket` handler and the legacy direct TCP/TLS handler (eliminating duplicated
+//! AUTH, HELLO, CLIENT, INFO, METRICS, ROLE, REPLCONF, REPLICAOF, SAVE, AOF, PUBLISH,
+//! WATCH/MULTI/EXEC, and blocking command validation logic).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_redis.engine
+import lin_redis.protocol
+import lin_redis.replication
+import std.strings
+
+internal struct ClientSessionState {
+	clientId: I64
+	peerIp: String
+	authed: Bool
+	proto: I64
+	clientName: String
+	replicaListenPort: I64
+	tx: engine.TxSession
+	subOpt: ?^engine.SubHandle
+	replicaLink: ?^replication.ReplicaLink
+	inReplicaMode: Bool
+}
+
+internal enum SessionStep {
+	Reply(protocol.RespValue)
+	Silent
+	CloseOk
+	Psync(String, I64)
+	SubscribeCmd(String)
+	BlockingPop(List[String], Bool, I64)
+	BlockingXRead(engine.ParsedXRead)
+	StoreCommand
+}
+
+fun HandleAuthStep(
+	srv: RedisServer,
+	st: ^ClientSessionState,
+	args: List[String],
+	needsAuth: Bool,
+	nowMs: I64,
+) -> SessionStep {
+	if !needsAuth {
+		return .Reply(.SimpleString("OK"))
+	}
+	if srv.authLimiter.IsBlocked((*st).peerIp, nowMs) {
+		srv.store.Metrics().authFailuresTotal.Inc()
+		return .Reply(.Error("ERR too many authentication failures, retry later"))
+	}
+	let pass = if args.Len() == 2 {
+		args[1]
+	} else if args.Len() == 3 {
+		args[2]
+	} else {
+		return .Reply(.Error("ERR wrong number of arguments for 'auth' command"))
+	}
+	if VerifyAuthPassword(pass, srv.config.requirePass) {
+		(*st).authed = true
+		srv.authLimiter.ResetIp((*st).peerIp)
+		return .Reply(.SimpleString("OK"))
+	}
+	srv.authLimiter.RecordFailure((*st).peerIp, nowMs)
+	srv.store.Metrics().authFailuresTotal.Inc()
+	.Reply(.Error("WRONGPASS invalid username-password pair"))
+}
+
+fun HandleHelloStep(
+	srv: RedisServer,
+	st: ^ClientSessionState,
+	args: List[String],
+	needsAuth: Bool,
+	nowMs: I64,
+) -> SessionStep {
+	var nextProto = (*st).proto
+	var helloOk = true
+	var helloErr = ""
+	if args.Len() >= 2 {
+		if args[1] == "2" {
+			nextProto = 2
+		} else if args[1] == "3" {
+			nextProto = 3
+		} else {
+			helloOk = false
+			helloErr = "NOPROTO unsupported protocol version"
+		}
+	}
+	var pendingClientName: ?String = .None
+	var hi: I64 = 2
+	for helloOk && hi < args.Len() {
+		let opt = args[hi].ToAsciiUpper()
+		if opt == "AUTH" && hi + 2 < args.Len() {
+			if needsAuth {
+				if srv.authLimiter.IsBlocked((*st).peerIp, nowMs) {
+					srv.store.Metrics().authFailuresTotal.Inc()
+					helloOk = false
+					helloErr = "ERR too many authentication failures, retry later"
+				} else if VerifyAuthPassword(args[hi + 2], srv.config.requirePass) {
+					(*st).authed = true
+					srv.authLimiter.ResetIp((*st).peerIp)
+				} else {
+					srv.authLimiter.RecordFailure((*st).peerIp, nowMs)
+					srv.store.Metrics().authFailuresTotal.Inc()
+					helloOk = false
+					helloErr = "WRONGPASS invalid username-password pair"
+				}
+			}
+			hi += 3
+		} else if opt == "SETNAME" && hi + 1 < args.Len() {
+			pendingClientName = .Some(args[hi + 1])
+			hi += 2
+		} else {
+			hi += 1
+		}
+	}
+	if !helloOk {
+		return .Reply(.Error(helloErr))
+	}
+	if !(*st).authed {
+		return .Reply(.Error("NOAUTH Authentication required."))
+	}
+	if let .Some(cn) = pendingClientName {
+		(*st).clientName = cn
+	}
+	(*st).proto = nextProto
+	if let .Some(sh) = (*st).subOpt {
+		srv.hub.SetProto(sh, nextProto)
+	}
+	let helloMap: List[protocol.RespMapPair] = [
+		protocol.RespMapPair{ key: .Bulk("server"); val: .Bulk("lin-redis") },
+		protocol.RespMapPair{ key: .Bulk("version"); val: .Bulk("0.3.3") },
+		protocol.RespMapPair{ key: .Bulk("proto"); val: .Int((*st).proto) },
+		protocol.RespMapPair{ key: .Bulk("id"); val: .Int((*st).clientId) },
+		protocol.RespMapPair{ key: .Bulk("mode"); val: .Bulk("standalone") },
+		protocol.RespMapPair{ key: .Bulk("role"); val: .Bulk(srv.repl.Role()) },
+	]
+	.Reply(.Map(helloMap))
+}
+
+fun HandleInfoStep(srv: RedisServer, args: List[String], nowMs: I64) -> SessionStep {
+	let section = if args.Len() >= 2 {
+		args[1].ToAsciiLower()
+	} else {
+		""
+	}
+	if section == "replication" {
+		return .Reply(.Bulk(srv.repl.RenderInfoSection()))
+	}
+	let base = match srv.store.Execute(["INFO"], nowMs).0 {
+		.Bulk(s) => s
+		_ => ""
+	}
+	let replSec = srv.repl.RenderInfoSection()
+	let sb = StringBuilder.WithCapacity(base.Len() + replSec.Len() + 64)
+	sb.Append(base)
+	sb.Append("# Clients\r\nconnected_clients:")
+	sb.AppendI64((*srv.activeConns).Load())
+	sb.Append("\r\nblocked_clients:")
+	sb.AppendI64(srv.waiters.BlockedCount())
+	sb.Append("\r\n")
+	sb.Append(replSec)
+	.Reply(.Bulk(sb.Build()))
+}
+
+fun HandleExecStep(
+	srv: RedisServer,
+	st: ^ClientSessionState,
+	aofBatch: List[List[String]],
+	replWireBuf: List[U8],
+	nowMs: I64,
+) -> SessionStep {
+	if !(*st).tx.inMulti {
+		return .Reply(.Error("ERR EXEC without MULTI"))
+	}
+	if srv.repl.IsReadOnlyReplica() {
+		var hasMut = false
+		var qi: I64 = 0
+		for qi < (*st).tx.queue.Len() {
+			if (*st).tx.queue[qi].Len() > 0 && engine.IsMutatingRedisCommand((*st).tx.queue[qi][0].ToAsciiUpper()) {
+				hasMut = true
+				break
+			}
+			qi += 1
+		}
+		if hasMut {
+			(*st).tx.Reset()
+			return .Reply(.Error("READONLY You can't write against a read only replica."))
+		}
+	}
+	let res = srv.store.ExecMulti((*st).tx.watched, (*st).tx.queue, nowMs)
+	(*st).tx.Reset()
+	var ai: I64 = 0
+	for ai < res.1.Len() {
+		let wc = res.1[ai]
+		if srv.config.enableAof {
+			aofBatch.Push(wc)
+		}
+		if srv.repl.IsMasterFast() {
+			protocol.EncodeCommandInto(replWireBuf, wc)
+		}
+		NotifyWaitersAfterWrite(srv, wc)
+		ai += 1
+	}
+	.Reply(res.0)
+}
+
+/// Evaluates all connection-level, security, replication, persistence, pub/sub, transaction,
+/// and blocking Redis commands uniformly for any transport backend.
+internal fun DispatchSessionCommand(
+	srv: RedisServer,
+	st: ^ClientSessionState,
+	cmd: String,
+	args: List[String],
+	needsAuth: Bool,
+	aofBatch: List[List[String]],
+	replWireBuf: List[U8],
+	nowMs: I64,
+) -> SessionStep {
+	if cmd == "QUIT" {
+		return .CloseOk
+	}
+	if cmd == "AUTH" {
+		return HandleAuthStep(srv, st, args, needsAuth, nowMs)
+	}
+	if cmd == "HELLO" {
+		return HandleHelloStep(srv, st, args, needsAuth, nowMs)
+	}
+	if !(*st).authed {
+		return .Reply(.Error("NOAUTH Authentication required."))
+	}
+	if cmd == "CLIENT" && args.Len() >= 2 {
+		let sub = args[1].ToAsciiUpper()
+		if sub == "SETNAME" && args.Len() == 3 {
+			(*st).clientName = args[2]
+			return .Reply(.SimpleString("OK"))
+		}
+		if sub == "GETNAME" {
+			return .Reply(if (*st).clientName.Len() == 0 {
+				.Null
+			} else {
+				.Bulk((*st).clientName)
+			})
+		}
+		if sub == "ID" {
+			return .Reply(.Int((*st).clientId))
+		}
+		return .Reply(.SimpleString("OK"))
+	}
+	if cmd == "METRICS" {
+		return .Reply(.Bulk(srv.RenderAllMetrics()))
+	}
+	if cmd == "INFO" {
+		return HandleInfoStep(srv, args, nowMs)
+	}
+	if cmd == "ROLE" {
+		return .Reply(srv.repl.BuildRoleResp())
+	}
+	if cmd == "REPLCONF" {
+		if args.Len() >= 3 && args[1].ToAsciiLower() == "listening-port" {
+			if let .Some(p) = I64.Parse(args[2]) {
+				(*st).replicaListenPort = p
+			}
+		}
+		if args.Len() >= 2 && args[1].ToAsciiUpper() == "ACK" {
+			return .Silent
+		}
+		return .Reply(.SimpleString("OK"))
+	}
+	if cmd == "REPLICAOF" || cmd == "SLAVEOF" {
+		if args.Len() != 3 {
+			return .Reply(.Error("ERR wrong number of arguments for 'replicaof' command"))
+		}
+		if args[1].ToAsciiUpper() == "NO" && args[2].ToAsciiUpper() == "ONE" {
+			srv.repl.PromoteToMaster()
+			srv.obs.RecordSpan("redis.replication.failover", "action", "promote_master", true)
+			return .Reply(.SimpleString("OK"))
+		}
+		let rPort = match I64.Parse(args[2]) {
+			.Some(p) => if p >= 1 && p <= 65535 {
+				p
+			} else {
+				return .Reply(.Error("ERR invalid master port"))
+			}
+			.None => return .Reply(.Error("ERR value is not an integer or out of range"))
+		}
+		let sf = srv.repl.BecomeReplica(args[1], rPort)
+		let rSrv = srv
+		let rHost = args[1]
+		_ = spawn { RunReplicaSyncLoop(rSrv, rHost, rPort, sf) }
+		return .Reply(.SimpleString("OK"))
+	}
+	if cmd == "PSYNC" {
+		if args.Len() != 3 {
+			return .Reply(.Error("ERR wrong number of arguments for 'psync' command"))
+		}
+		let reqOff = match I64.Parse(args[2]) {
+			.Some(v) => v
+			.None => return .Reply(.Error("ERR invalid psync offset"))
+		}
+		return .Psync(args[1], reqOff)
+	}
+	if cmd == "SAVE" || cmd == "BGSAVE" {
+		if srv.rdbPath.Len() == 0 {
+			return .Reply(.Error("ERR persistence data directory not configured"))
+		}
+		return match engine.SaveRdbFile(srv.store, srv.rdbPath, nowMs) {
+			.Ok(_) => .Reply(.SimpleString("OK"))
+			.Err(e) => .Reply(.Error(e.ToString()))
+		}
+	}
+	if cmd == "REWRITEAOF" || cmd == "BGREWRITEAOF" {
+		return match srv.aof.Rewrite(srv.store, nowMs) {
+			.Ok(_) => .Reply(.SimpleString("OK"))
+			.Err(e) => .Reply(.Error(e.ToString()))
+		}
+	}
+	if cmd == "PUBLISH" {
+		if args.Len() != 3 {
+			return .Reply(.Error("ERR wrong number of arguments for 'publish' command"))
+		}
+		return .Reply(.Int(srv.hub.Publish(args[1], args[2])))
+	}
+	if cmd == "SUBSCRIBE" || cmd == "PSUBSCRIBE" || cmd == "UNSUBSCRIBE" || cmd == "PUNSUBSCRIBE" {
+		return .SubscribeCmd(cmd)
+	}
+	if cmd == "WATCH" {
+		if (*st).tx.inMulti {
+			return .Reply(.Error("ERR WATCH inside MULTI is not allowed"))
+		}
+		if args.Len() < 2 {
+			return .Reply(.Error("ERR wrong number of arguments for 'watch' command"))
+		}
+		let keys = List[String].WithCapacity(args.Len() - 1)
+		var wi: I64 = 1
+		for wi < args.Len() {
+			keys.Push(args[wi])
+			wi += 1
+		}
+		(*st).tx.Watch(srv.store, keys)
+		return .Reply(.SimpleString("OK"))
+	}
+	if cmd == "UNWATCH" {
+		(*st).tx.Unwatch()
+		return .Reply(.SimpleString("OK"))
+	}
+	if cmd == "MULTI" {
+		if (*st).tx.inMulti {
+			return .Reply(.Error("ERR MULTI calls can not be nested"))
+		}
+		(*st).tx.inMulti = true
+		(*st).tx.queue = []
+		return .Reply(.SimpleString("OK"))
+	}
+	if cmd == "DISCARD" {
+		if !(*st).tx.inMulti {
+			return .Reply(.Error("ERR DISCARD without MULTI"))
+		}
+		(*st).tx.Reset()
+		return .Reply(.SimpleString("OK"))
+	}
+	if cmd == "EXEC" {
+		return HandleExecStep(srv, st, aofBatch, replWireBuf, nowMs)
+	}
+	if (*st).tx.inMulti {
+		if (*st).tx.queue.Len() >= engine.MAX_TX_QUEUE {
+			return .Reply(.Error("ERR transaction queue exceeded MAX_TX_QUEUE (4096)"))
+		}
+		(*st).tx.queue.Push(args)
+		return .Reply(.SimpleString("QUEUED"))
+	}
+	if cmd == "BLPOP" || cmd == "BRPOP" {
+		if args.Len() < 3 {
+			return .Reply(.Error("ERR wrong number of arguments for '" + cmd + "' command"))
+		}
+		if srv.repl.IsReadOnlyReplica() {
+			return .Reply(.Error("READONLY You can't write against a read only replica."))
+		}
+		let timeoutSec = match F64.Parse(args[args.Len() - 1]) {
+			.Some(f) => if f >= 0.0 && f <= 86400.0 {
+				f
+			} else {
+				return .Reply(.Error("ERR timeout is out of range"))
+			}
+			.None => return .Reply(.Error("ERR timeout is not a float or out of range"))
+		}
+		let keys = List[String].WithCapacity(args.Len() - 2)
+		var ki: I64 = 1
+		for ki < args.Len() - 1 {
+			keys.Push(args[ki])
+			ki += 1
+		}
+		return .BlockingPop(keys, cmd == "BLPOP", (timeoutSec * 1000.0) as I64)
+	}
+	if cmd == "XREAD" {
+		let parsed = match engine.ParseXReadArgs(args) {
+			.Ok(p) => p
+			.Err(e) => return .Reply(.Error(e.ToString()))
+		}
+		if parsed.hasBlock {
+			return .BlockingXRead(parsed)
+		}
+	}
+	if engine.IsMutatingRedisCommand(cmd) && srv.repl.IsReadOnlyReplica() {
+		return .Reply(.Error("READONLY You can't write against a read only replica."))
+	}
+	.StoreCommand
+}

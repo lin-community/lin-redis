@@ -1,0 +1,350 @@
+//! Streams (`XADD`/`XLEN`/`XRANGE`/`XREVRANGE`/`XDEL`/`XTRIM`/`XREAD`) persistence &
+//! blocking `BLPOP`/`BRPOP`/`XREAD BLOCK` concurrency (`--race`) tests plus shared TCP/TLS test helpers.
+
+@file:When(BuildTarget.IS_TEST)
+
+import lin_redis.transport
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+internal fun SendTcpCmdAndRead(var sock: net.TcpStream, args: List[String]) -> RespValue ! String {
+	let wire = List[U8].WithCapacity(128)
+	EncodeCommandInto(wire, args)
+	if !transport.WriteAllRedis(var sock, wire.AsSlice()) {
+		return .Err("tcp write failed")
+	}
+	let buf = List[U8].WithCapacity(4096)
+	for true {
+		match ParseRespValue(buf.AsSlice(), 0, 0) {
+			.Ok(.Some(pair)) => return .Ok(pair.0)
+			.Ok(.None) => {}
+			.Err(e) => return .Err("resp parse failed: " + e.ToString())
+		}
+		match sock.Read(buf, 65536) {
+			.Ok(n) => if n <= 0 {
+				return .Err("tcp eof")
+			}
+			.Err(e) => return .Err("tcp read failed: " + e.ToString())
+		}
+	}
+	.Err("unreachable")
+}
+
+internal fun SendTlsCmdAndRead(var stream: tls.TlsStream, args: List[String]) -> RespValue ! String {
+	let wire = List[U8].WithCapacity(128)
+	EncodeCommandInto(wire, args)
+	match stream.WriteAll(wire) {
+		.Ok(_) => {}
+		.Err(e) => return .Err("tls write failed: " + e)
+	}
+	let buf = List[U8].WithCapacity(4096)
+	for true {
+		match ParseRespValue(buf.AsSlice(), 0, 0) {
+			.Ok(.Some(pair)) => return .Ok(pair.0)
+			.Ok(.None) => {}
+			.Err(e) => return .Err("resp parse failed: " + e.ToString())
+		}
+		match stream.Read(65536) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					return .Err("tls eof")
+				}
+				buf.AppendSlice(chunk.AsSlice())
+			}
+			.Err(e) => return .Err("tls read failed: " + e)
+		}
+	}
+	.Err("unreachable")
+}
+
+@Test
+pub fun TestStreamsCorePersistenceAndAdversarialBounds(t: ^testing.Test) {
+	let store = RedisStore.New(StoreConfig.Default())
+	let now: I64 = 1_700_000_000_000
+
+	// 1. Auto-ID monotonic generation (same ms increments seq!)
+	let r1 = store.Execute(["XADD", "s1", "*", "k1", "v1"], now)
+	t.Assert(r1.1, "XADD is write")
+	let id1 = match r1.0 {
+		.Bulk(s) => s
+		_ => {
+			t.Fail("expected Bulk id1")
+			return
+		}
+	}
+	t.Equal(id1, "1700000000000-0", "first auto ID")
+
+	let r2 = store.Execute(["XADD", "s1", "*", "k2", "v2"], now)
+	let id2 = match r2.0 {
+		.Bulk(s) => s
+		_ => {
+			t.Fail("expected Bulk id2")
+			return
+		}
+	}
+	t.Equal(id2, "1700000000000-1", "same-ms auto ID increments seq")
+
+	// Strict monotonicity enforcement: 0-0, equal ID, and smaller ID MUST fail!
+	match store.Execute(["XADD", "s1", "0-0", "a", "b"], now).0 {
+		.Error(m) => t.Assert(m.Contains("0-0"), "0-0 rejected")
+		_ => t.Fail("0-0 must be rejected")
+	}
+	match store.Execute(["XADD", "s1", id2, "a", "b"], now).0 {
+		.Error(m) => t.Assert(m.Contains("equal or smaller"), "duplicate ID rejected")
+		_ => t.Fail("duplicate ID must be rejected")
+	}
+	match store.Execute(["XADD", "s1", "1699999999999-9", "a", "b"], now).0 {
+		.Error(m) => t.Assert(m.Contains("equal or smaller"), "smaller ID rejected")
+		_ => t.Fail("smaller ID must be rejected")
+	}
+
+	// Explicit larger ID + MAXLEN trimming
+	let r3 = store.Execute(["XADD", "s1", "1700000000005-0", "k3", "v3", "extra", "yes"], now + 5)
+	t.Assert(r3.1, "explicit XADD is write")
+	match store.Execute(["XLEN", "s1"], now + 5).0 {
+		.Int(n) => t.Equal(n, 3, "XLEN == 3")
+		_ => t.Fail("expected Int 3")
+	}
+	match store.Execute(["TYPE", "s1"], now + 5).0 {
+		.SimpleString(s) => t.Equal(s, "stream", "TYPE == stream")
+		_ => t.Fail("expected stream type")
+	}
+
+	// XRANGE & XREVRANGE with COUNT and exclusive bound
+	match store.Execute(["XRANGE", "s1", "-", "+", "COUNT", "2"], now + 5).0 {
+		.Array(arr) => t.Equal(arr.Len(), 2, "XRANGE COUNT 2")
+		_ => t.Fail("expected Array len 2")
+	}
+	match store.Execute(["XREVRANGE", "s1", "+", "(" + id1], now + 5).0 {
+		.Array(arr) => t.Equal(arr.Len(), 2, "XREVRANGE excluding id1 returns 2 entries")
+		_ => t.Fail("expected Array len 2")
+	}
+
+	// Non-blocking XREAD across streams
+	match store.Execute(["XREAD", "COUNT", "2", "STREAMS", "s1", id1], now + 5).0 {
+		.Array(streams) => t.Equal(streams.Len(), 1, "XREAD returned 1 stream")
+		_ => t.Fail("expected XREAD Array")
+	}
+	match store.Execute(["XREAD", "STREAMS", "s1", "$"], now + 5).0 {
+		.Null => {}
+		_ => t.Fail("non-blocking XREAD with $ must return Null")
+	}
+
+	// XDEL & XTRIM MAXLEN
+	match store.Execute(["XDEL", "s1", id2], now + 5).0 {
+		.Int(d) => t.Equal(d, 1, "XDEL removed 1")
+		_ => t.Fail("expected Int 1")
+	}
+	_ = store.Execute(["XADD", "s1", "MAXLEN", "2", "*", "k4", "v4"], now + 10)
+	match store.Execute(["XLEN", "s1"], now + 10).0 {
+		.Int(n) => t.Equal(n, 2, "MAXLEN 2 capped length to 2")
+		_ => t.Fail("expected Int 2")
+	}
+	match store.Execute(["XTRIM", "s1", "MAXLEN", "=", "1"], now + 10).0 {
+		.Int(tr) => t.Equal(tr, 1, "XTRIM trimmed 1")
+		_ => t.Fail("expected Int 1")
+	}
+
+	// WRONGTYPE guard
+	_ = store.Execute(["SET", "plain_str", "hello"], now)
+	match store.Execute(["XADD", "plain_str", "*", "f", "v"], now).0 {
+		.Error(m) => t.Assert(m.Contains("WRONGTYPE"), "XADD on string fails WRONGTYPE")
+		_ => t.Fail("expected WRONGTYPE error")
+	}
+
+	// 2. RDB LZ4+CRC32C roundtrip preserves Stream entries & lastId monotonicity
+	let rdb = EncodeRdbBytes(store, now + 10)
+	let store2 = RedisStore.New(StoreConfig.Default())
+	match DecodeRdbBytes(store2, rdb.AsSlice(), now + 10) {
+		.Ok(n) => t.Assert(n >= 2, "RDB restored entries")
+		.Err(e) => {
+			t.Fail("RDB decode failed: " + e.ToString())
+			return
+		}
+	}
+	match store2.Execute(["XLEN", "s1"], now + 10).0 {
+		.Int(n) => t.Equal(n, 1, "restored stream XLEN == 1")
+		_ => t.Fail("expected restored XLEN 1")
+	}
+	match store2.Execute(["XADD", "s1", "1700000000005-0", "old", "id"], now + 10).0 {
+		.Error(m) => t.Assert(m.Contains("equal or smaller"), "RDB preserved lastId monotonicity")
+		_ => t.Fail("RDB must preserve lastId")
+	}
+
+	// 3. AOF Rewrite & Replay restores Stream exact IDs & fields
+	let aofPath = t.TempDir() + "/stream.aof"
+	let aof = AofManager.New(aofPath, true)
+	match aof.Rewrite(store2, now + 10) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AOF rewrite failed: " + e.ToString())
+			return
+		}
+	}
+	let store3 = RedisStore.New(StoreConfig.Default())
+	match aof.ReplayAndTruncate(store3, now + 10) {
+		.Ok(pair) => t.Assert(pair.0 >= 2 && pair.1 == 0, "AOF replay exact")
+		.Err(e) => {
+			t.Fail("AOF replay failed: " + e.ToString())
+			return
+		}
+	}
+	match store3.Execute(["XLEN", "s1"], now + 10).0 {
+		.Int(n) => t.Equal(n, 1, "AOF restored stream XLEN == 1")
+		_ => t.Fail("expected AOF restored XLEN 1")
+	}
+
+	// 4. Live Unix epoch millisecond IDs (>= 1_700_000_000_000) & strict monotonic rollback protection.
+	let liveStore = RedisStore.New(StoreConfig.Default())
+	let liveNow = NowMillis()
+	t.Assert(liveNow >= 1_700_000_000_000, "NowMillis() must return Unix epoch milliseconds >= 1700000000000")
+	let liveRes1 = liveStore.Execute(["XADD", "live_unix", "*", "k", "v1"], liveNow)
+	let liveId1 = match liveRes1.0 {
+		.Bulk(s) => match StreamId.ParseExact(s) {
+			.Some(id) => id
+			.None => {
+				t.Fail("invalid live stream id: " + s)
+				return
+			}
+		}
+		_ => {
+			t.Fail("expected Bulk id from live XADD *")
+			return
+		}
+	}
+	t.Assert(liveId1.ms >= 1_700_000_000_000, "XADD * ms must be real Unix epoch millis >= 1700000000000")
+	let liveRes2 = liveStore.Execute(["XADD", "live_unix", "*", "k", "v2"], liveNow - 5000)
+	let liveId2 = match liveRes2.0 {
+		.Bulk(s) => match StreamId.ParseExact(s) {
+			.Some(id) => id
+			.None => {
+				t.Fail("invalid rollback stream id: " + s)
+				return
+			}
+		}
+		_ => {
+			t.Fail("expected Bulk id from rollback XADD *")
+			return
+		}
+	}
+	t.Equal(liveId2.ms, liveId1.ms, "clock rollback keeps lastId.ms")
+	t.Equal(liveId2.seq, liveId1.seq + 1, "clock rollback increments seq monotonically")
+}
+
+@Test
+pub fun TestBlockingListPopAndXReadBlockUnderRace(t: ^testing.Test) {
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	let srv = match RedisServer.Bind(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("bind failed: " + e.ToString())
+			return
+		}
+	}
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad addr")
+			return
+		}
+	}
+
+	// 1. BLPOP immediate wakeup on multi-key wait when second key receives RPUSH
+	let wakeTask = spawn {
+		time.SleepMillis(40)
+		if let .Ok(s0) = net.TcpStream.Connect(addr) {
+			var s = s0
+			defer s.Close()
+			s.SetReadTimeout(time.Duration.FromMillis(3000))
+			_ = SendTcpCmdAndRead(var s, ["RPUSH", "q_hi", "job_42"])
+		}
+	}
+
+	var cli1 = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer cli1.Close()
+	cli1.SetReadTimeout(time.Duration.FromMillis(5000))
+
+	let t0 = NowMillis()
+	match SendTcpCmdAndRead(var cli1, ["BLPOP", "q_empty", "q_hi", "3"]) {
+		.Ok(.Array(pair)) => {
+			t.Equal(pair.Len(), 2, "BLPOP returned [key, val]")
+			match pair[0] {
+				.Bulk(k) => t.Equal(k, "q_hi", "woke on q_hi")
+				_ => t.Fail("expected Bulk key")
+			}
+			match pair[1] {
+				.Bulk(v) => t.Equal(v, "job_42", "popped job_42")
+				_ => t.Fail("expected Bulk val")
+			}
+		}
+		.Ok(_) => t.Fail("expected Array from BLPOP")
+		.Err(e) => t.Fail("BLPOP failed: " + e)
+	}
+	t.Assert(NowMillis() - t0 < 1500, "BLPOP woke immediately instead of waiting full timeout")
+	_ = wakeTask.Join()
+
+	// 2. Multi-key priority & BRPOP right-end pop
+	_ = SendTcpCmdAndRead(var cli1, ["RPUSH", "p1", "a", "b"])
+	_ = SendTcpCmdAndRead(var cli1, ["RPUSH", "p2", "x"])
+	match SendTcpCmdAndRead(var cli1, ["BRPOP", "p1", "p2", "1"]) {
+		.Ok(.Array(pair)) => {
+			t.Equal(pair.Len(), 2, "BRPOP returned 2 elems")
+			match pair[0] {
+				.Bulk(k) => t.Equal(k, "p1", "priority first key p1 wins")
+				_ => t.Fail("expected p1")
+			}
+			match pair[1] {
+				.Bulk(v) => t.Equal(v, "b", "BRPOP popped rightmost element 'b'")
+				_ => t.Fail("expected b")
+			}
+		}
+		_ => t.Fail("BRPOP priority check failed")
+	}
+
+	// 3. Exact timeout returns Null cleanly
+	let t1 = NowMillis()
+	match SendTcpCmdAndRead(var cli1, ["BLPOP", "never_pushed", "0.1"]) {
+		.Ok(.Null) => {}
+		.Ok(_) => t.Fail("expected Null on BLPOP timeout")
+		.Err(e) => t.Fail("BLPOP timeout failed: " + e)
+	}
+	t.Assert(NowMillis() - t1 >= 80 && NowMillis() - t1 < 1000, "BLPOP honored 100ms timeout")
+
+	// 4. XREAD BLOCK with '$' wakes immediately when XADD commits
+	let xaddTask = spawn {
+		time.SleepMillis(40)
+		if let .Ok(s0) = net.TcpStream.Connect(addr) {
+			var s = s0
+			defer s.Close()
+			s.SetReadTimeout(time.Duration.FromMillis(3000))
+			_ = SendTcpCmdAndRead(var s, ["XADD", "live_events", "*", "ev", "ready"])
+		}
+	}
+	match SendTcpCmdAndRead(var cli1, ["XREAD", "BLOCK", "2000", "STREAMS", "live_events", "$"]) {
+		.Ok(.Array(streams)) => t.Equal(streams.Len(), 1, "XREAD BLOCK received 1 stream")
+		.Ok(_) => t.Fail("expected Array from XREAD BLOCK")
+		.Err(e) => t.Fail("XREAD BLOCK failed: " + e)
+	}
+	_ = xaddTask.Join()
+
+	// 5. XREAD BLOCK timeout returns Null & waiter count drains cleanly to 0
+	match SendTcpCmdAndRead(var cli1, ["XREAD", "BLOCK", "80", "STREAMS", "live_events", "$"]) {
+		.Ok(.Null) => {}
+		_ => t.Fail("expected Null on XREAD BLOCK timeout")
+	}
+	time.SleepMillis(20)
+	t.Equal(srv.waiters.BlockedCount(), 0, "zero leaked blocked waiters")
+}

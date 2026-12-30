@@ -1,0 +1,317 @@
+//! `smart-socket` RESP2/RESP3 batch protocol decoder, bounded reply write buffer pool,
+//! immutable `SharedBytes` static frames, and hot-command classification.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_redis.protocol
+import core.atomic
+import smart_socket
+
+pub const RESP_BUFFER_POOL_MAX_ITEMS: I64 = 64
+pub const RESP_BUFFER_POOL_MAX_CAP: I64 = 65_536
+pub const RESP_MAX_BATCH_COMMANDS: I64 = 64
+pub const RESP_VECTORED_BULK_THRESHOLD: I64 = 256
+
+/// Bounded pool of reusable RESP reply buffers minimizing per-batch heap allocations.
+pub struct RespWriteBufferPool {
+	internal buffers: Mutex[List[List[U8]]]
+	internal maxItems: I64
+	internal maxBufCap: I64
+	internal hits: ^atomic.I64
+	internal misses: ^atomic.I64
+}
+
+def RespWriteBufferPool {
+	pub fun New(maxItems: I64, maxBufCap: I64) -> RespWriteBufferPool {
+		let items = if maxItems > 0 {
+			maxItems
+		} else {
+			RESP_BUFFER_POOL_MAX_ITEMS
+		}
+		let cap = if maxBufCap > 0 {
+			maxBufCap
+		} else {
+			RESP_BUFFER_POOL_MAX_CAP
+		}
+		RespWriteBufferPool{
+			buffers: Mutex[List[List[U8]]].New(List[List[U8]].WithCapacity(items))
+			maxItems: items
+			maxBufCap: cap
+			hits: box atomic.I64.New(0)
+			misses: box atomic.I64.New(0)
+		}
+	}
+
+	pub fun Default() -> RespWriteBufferPool {
+		RespWriteBufferPool.New(RESP_BUFFER_POOL_MAX_ITEMS, RESP_BUFFER_POOL_MAX_CAP)
+	}
+
+	pub fun Acquire(self, capHint: I64) -> List[U8] {
+		let got: ?List[U8] = self.buffers.With { list =>
+			if (*list).Len() > 0 {
+				let idx = (*list).Len() - 1
+				let b = (*list)[idx]
+				_ = (*list).Pop()
+				.Some(b)
+			} else {
+				.None
+			}
+		}
+		match got {
+			.Some(b) => {
+				b.Clear()
+				_ = (*self.hits).FetchAdd(1)
+				b
+			}
+			.None => {
+				_ = (*self.misses).FetchAdd(1)
+				let cap = if capHint > 0 { capHint } else { 4096 }
+				List[U8].WithCapacity(cap)
+			}
+		}
+	}
+
+	pub fun Release(self, buf: List[U8]) {
+		if buf.Cap() > self.maxBufCap {
+			return
+		}
+		buf.Clear()
+		self.buffers.With { list =>
+			if (*list).Len() < self.maxItems {
+				(*list).Push(buf)
+			}
+		}
+	}
+
+	/// Returns `(hits, misses, currentlyPooled)`.
+	pub fun Stats(self) -> struct(I64, I64, I64) {
+		let pooled = self.buffers.With(list => (*list).Len())
+		.((*self.hits).Load(), (*self.misses).Load(), pooled)
+	}
+}
+
+/// Pre-encoded immutable `smart_socket.SharedBytes` RESP frames for zero-copy static replies.
+pub struct RespStaticFrames {
+	pub ok: smart_socket.SharedBytes
+	pub pong: smart_socket.SharedBytes
+	pub queued: smart_socket.SharedBytes
+	pub nullResp2: smart_socket.SharedBytes
+	pub nullResp3: smart_socket.SharedBytes
+	pub readonlyErr: smart_socket.SharedBytes
+	pub noAuthErr: smart_socket.SharedBytes
+	pub maxClientsErr: smart_socket.SharedBytes
+	pub crlf: smart_socket.SharedBytes
+}
+
+def RespStaticFrames {
+	pub fun New() -> RespStaticFrames {
+		RespStaticFrames{
+			ok: smart_socket.SharedBytes.FromString("+OK\r\n")
+			pong: smart_socket.SharedBytes.FromString("+PONG\r\n")
+			queued: smart_socket.SharedBytes.FromString("+QUEUED\r\n")
+			nullResp2: smart_socket.SharedBytes.FromString("$-1\r\n")
+			nullResp3: smart_socket.SharedBytes.FromString("_\r\n")
+			readonlyErr: smart_socket.SharedBytes.FromString("-READONLY You can't write against a read only replica.\r\n")
+			noAuthErr: smart_socket.SharedBytes.FromString("-NOAUTH Authentication required.\r\n")
+			maxClientsErr: smart_socket.SharedBytes.FromString("-ERR max number of clients reached\r\n")
+			crlf: smart_socket.SharedBytes.FromString("\r\n")
+		}
+	}
+}
+
+/// One pipelined batch of complete RESP2/RESP3 commands decoded from `smart_socket.ReadBuffer`.
+pub struct RespCommandBatch {
+	pub cmds: List[List[String]]
+	pub cmdBytes: List[I64]
+}
+
+@NoGC
+internal fun ShouldStopBatchAfter(verbRaw: String) -> Bool {
+	let n = verbRaw.Len()
+	if n == 4 {
+		return protocol.AsciiEqualsUpper(verbRaw, "QUIT")
+	}
+	if n == 5 {
+		return protocol.AsciiEqualsUpper(verbRaw, "PSYNC") ||
+			protocol.AsciiEqualsUpper(verbRaw, "BLPOP") ||
+			protocol.AsciiEqualsUpper(verbRaw, "BRPOP") ||
+			protocol.AsciiEqualsUpper(verbRaw, "XREAD")
+	}
+	if n == 7 {
+		return protocol.AsciiEqualsUpper(verbRaw, "SLAVEOF")
+	}
+	if n == 9 {
+		return protocol.AsciiEqualsUpper(verbRaw, "SUBSCRIBE") || protocol.AsciiEqualsUpper(verbRaw, "REPLICAOF")
+	}
+	if n == 10 {
+		return protocol.AsciiEqualsUpper(verbRaw, "PSUBSCRIBE")
+	}
+	false
+}
+
+@NoGC
+internal fun IsHotDirectCommand(v: String) -> I64 {
+	// Returns: 0 = not hot, 1 = read-only (GET/HGET/PING), 2 = write (SET/DEL/INCR/HSET/RPOP), 3 = list push (LPUSH/RPUSH).
+	let n = v.Len()
+	if n == 3 {
+		if protocol.AsciiEqualsUpper(v, "GET") {
+			return 1
+		}
+		if protocol.AsciiEqualsUpper(v, "SET") || protocol.AsciiEqualsUpper(v, "DEL") {
+			return 2
+		}
+	} else if n == 4 {
+		if protocol.AsciiEqualsUpper(v, "HGET") || protocol.AsciiEqualsUpper(v, "PING") {
+			return 1
+		}
+		if protocol.AsciiEqualsUpper(v, "HSET") || protocol.AsciiEqualsUpper(v, "INCR") ||
+				protocol.AsciiEqualsUpper(v, "RPOP") {
+			return 2
+		}
+	} else if n == 5 {
+		if protocol.AsciiEqualsUpper(v, "LPUSH") || protocol.AsciiEqualsUpper(v, "RPUSH") {
+			return 3
+		}
+	}
+	0
+}
+
+fun EncodeRespCommandBatch(batch: RespCommandBatch, var out: List[U8]) -> Unit ! smart_socket.SocketError {
+	var i: I64 = 0
+	for i < batch.cmds.Len() {
+		protocol.EncodeCommandInto(out, batch.cmds[i])
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Builds a `smart_socket.Protocol[RespCommandBatch]` decoder backed directly by
+/// `smart_socket.ReadBuffer` with zero-copy pipelining and `MAX_PIPELINE_BUF` enforcement.
+pub fun NewRespBatchProtocol() -> smart_socket.Protocol[RespCommandBatch] {
+	smart_socket.Protocol[RespCommandBatch]{
+		decode: (var rb) => {
+			let rem = rb.ReadableLen()
+			if rem == 0 {
+				return .Ok(.None)
+			}
+			let sl = rb.ReadableSlice()
+			var pos: I64 = 0
+			let cmds = List[List[String]].WithCapacity(4)
+			let sizes = List[I64].WithCapacity(4)
+			let scratch = List[String].WithCapacity(8)
+
+			for pos < sl.Len() && cmds.Len() < RESP_MAX_BATCH_COMMANDS {
+				match protocol.ParseCommandFrameInto(sl, pos, scratch) {
+					.Ok(.Some(consumed)) => {
+						pos += consumed
+						if scratch.Len() == 0 {
+							continue
+						}
+						let args = List[String].WithCapacity(scratch.Len())
+						var i: I64 = 0
+						for i < scratch.Len() {
+							args.Push(scratch[i])
+							i += 1
+						}
+						let stopAfter = ShouldStopBatchAfter(args[0])
+						cmds.Push(args)
+						sizes.Push(consumed)
+						if stopAfter {
+							break
+						}
+					}
+					.Ok(.None) => break
+					.Err(e) => {
+						if cmds.Len() > 0 {
+							break
+						}
+						return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+					}
+				}
+			}
+
+			if pos > 0 {
+				rb.Consume(pos)
+			}
+			if cmds.Len() == 0 {
+				if rb.ReadableLen() >= protocol.MAX_PIPELINE_BUF {
+					return .Err(smart_socket.SocketError.New(
+						.LimitExceeded,
+						"Protocol error: pipeline buffer limit exceeded (32MiB)",
+					))
+				}
+				return .Ok(.None)
+			}
+			.Ok(.Some(RespCommandBatch{ cmds: cmds; cmdBytes: sizes }))
+		}
+		encode: (batch, var out) => EncodeRespCommandBatch(batch, var out)
+	}
+}
+
+/// Server-internal `Protocol[RespCommandBatch]` preserving protocol errors as a terminal
+/// sentinel (`cmdBytes[i] == -1`) so the handler flushes `-ERR ...` before closing gracefully.
+internal fun NewServerRespBatchProtocol() -> smart_socket.Protocol[RespCommandBatch] {
+	smart_socket.Protocol[RespCommandBatch]{
+		decode: (var rb) => {
+			let rem = rb.ReadableLen()
+			if rem == 0 {
+				return .Ok(.None)
+			}
+			let sl = rb.ReadableSlice()
+			var pos: I64 = 0
+			let cmds = List[List[String]].WithCapacity(4)
+			let sizes = List[I64].WithCapacity(4)
+			let scratch = List[String].WithCapacity(8)
+			var protoErr = ""
+
+			for pos < sl.Len() && cmds.Len() < RESP_MAX_BATCH_COMMANDS {
+				match protocol.ParseCommandFrameInto(sl, pos, scratch) {
+					.Ok(.Some(consumed)) => {
+						pos += consumed
+						if scratch.Len() == 0 {
+							continue
+						}
+						let args = List[String].WithCapacity(scratch.Len())
+						var i: I64 = 0
+						for i < scratch.Len() {
+							args.Push(scratch[i])
+							i += 1
+						}
+						let stopAfter = ShouldStopBatchAfter(args[0])
+						cmds.Push(args)
+						sizes.Push(consumed)
+						if stopAfter {
+							break
+						}
+					}
+					.Ok(.None) => break
+					.Err(e) => {
+						protoErr = e.ToString()
+						pos = sl.Len()
+						break
+					}
+				}
+			}
+
+			if pos > 0 {
+				rb.Consume(pos)
+			}
+			if protoErr.Len() > 0 {
+				cmds.Push([protoErr])
+				sizes.Push(-1)
+				return .Ok(.Some(RespCommandBatch{ cmds: cmds; cmdBytes: sizes }))
+			}
+			if cmds.Len() == 0 {
+				if rb.ReadableLen() >= protocol.MAX_PIPELINE_BUF {
+					rb.Consume(rb.ReadableLen())
+					cmds.Push(["ERR Protocol error: pipeline buffer limit exceeded (32MiB)"])
+					sizes.Push(-1)
+					return .Ok(.Some(RespCommandBatch{ cmds: cmds; cmdBytes: sizes }))
+				}
+				return .Ok(.None)
+			}
+			.Ok(.Some(RespCommandBatch{ cmds: cmds; cmdBytes: sizes }))
+		}
+		encode: (batch, var out) => EncodeRespCommandBatch(batch, var out)
+	}
+}
