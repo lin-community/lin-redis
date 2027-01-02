@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none" role="img" aria-label="Lin-Redis">
+  <defs>
+    <linearGradient id="lr-g1" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="55%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="lr-g2" x1="8" y1="8" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#7dd3fc"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="36" height="36" rx="10" fill="url(#lr-g1)"/>
+  <path d="M20 9L31 14.5L20 20L9 14.5L20 9Z" fill="url(#lr-g2)"/>
+  <path d="M9 20.5L20 26L31 20.5" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+  <path d="M9 26.2L20 31.7L31 26.2" stroke="#bae6fd" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"/>
+  <circle cx="20" cy="14.5" r="2.2" fill="#0369a1"/>
+</svg>

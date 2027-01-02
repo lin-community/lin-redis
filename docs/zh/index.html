@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="zh-CN" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lin-Redis 0.3.8 · 面向 Lin 编程语言（Lin Programming Language）的纯 Lin 缓存引擎与 RESP2/RESP3 服务端</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Lang / Lin Programming Language）的 100% 纯 Lin（零 FFI）可嵌入内存缓存引擎与独立 RESP2/RESP3 Redis 兼容服务端 v0.3.8：基于 smart-socket 的 TCP/TLS 1.3/mTLS 引擎、跳表 ZSet、Streams、BLPOP/BRPOP、主从 PSYNC 复制、防崩溃 AOF、双重 CRC32C LZ4 RDB，12 并发实测 182.4k ops/s，GET/SET 420.5 ns 零分配。">
+  <link rel="canonical" href="https://lin-community.github.io/lin-redis/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-redis/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-redis/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-redis/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Lin-Redis · Lin Programming Language">
+  <meta property="og:title" content="Lin-Redis 0.3.8 · 面向 Lin 编程语言的纯 Lin 缓存引擎与 RESP2/RESP3 服务端">
+  <meta property="og:description" content="100% 纯 Lin（零 FFI）可嵌入缓存引擎与独立 RESP2/RESP3 Redis 兼容服务端：TLS 1.3/mTLS、Streams、跳表 ZSet、主从 PSYNC、AOF + LZ4 RDB，182.4k ops/s。">
+  <meta property="og:url" content="https://lin-community.github.io/lin-redis/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-redis/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Lin-Redis 0.3.8 · 面向 Lin Programming Language 的纯 Lin RESP2/RESP3 服务端">
+  <meta name="twitter:description" content="100% 纯 Lin（零 FFI）可嵌入缓存与 RESP2/RESP3 Redis 兼容服务端：182.4k ops/s、420.5 ns 零分配 GET/SET、TLS 1.3/mTLS、PSYNC、AOF + LZ4 RDB。">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-redis/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Lin-Redis",
+    "alternateName": "Lin-Redis for Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "applicationCategory": "DatabaseApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.3.8",
+    "codeRepository": "https://github.com/lin-community/lin-redis",
+    "url": "https://lin-community.github.io/lin-redis/",
+    "description": "面向 Lin 编程语言的纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能 Redis 兼容服务端，支持 TLS 1.3/mTLS、跳表 ZSet、Streams、主从 PSYNC 复制、AOF 与 LZ4+CRC32C RDB。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/></symbol>
+    <symbol id="i-sync" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.3L3 16m0-4a9 9 0 0 1 15.5-6.3L21 8m0-5v5h-5M3 21v-5h5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6C10 4.5 6 4 2 5v14c4-1 8-.5 10 1 2-1.5 6-2 10-1V5c-4-1-8-.5-10 1Zm0 0v14"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#configurator">跳转到正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/logo.svg" width="32" height="32" alt="">
+        <span class="brand-word">Lin-Redis</span>
+        <span class="brand-ver">v0.3.8</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#configurator">部署配置器</a>
+        <a href="#capabilities">核心能力</a>
+        <a href="#architecture">架构与安全</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/redis-valkey-dragonfly/">竞品对比</a>
+        <a href="../guides/resp-aof-rdb/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="lang-btn" id="langBtn" type="button" data-href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </button>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn github-btn" href="https://github.com/lin-community/lin-redis" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+        <div class="hero-rail"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill pill-pure">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.3.8 &middot; 100% 纯 Lin &middot; 零 FFI</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+
+          <h1 id="heroTitle">纯 Lin 可嵌入缓存引擎与 RESP2/RESP3 高性能服务端</h1>
+
+          <p class="hero-lead">
+            面向 <strong>Lin 编程语言（Lin Programming Language）</strong> 的零 FFI 缓存与 Redis 兼容服务端：既可进程内直接嵌入 <code>lin_redis.RedisStore</code>，也可部署为独立单二进制，内置 <code>smart-socket</code> TCP/TLS 1.3/mTLS、跳表 ZSet、Streams、阻塞队列、主从 <code>PSYNC</code> 复制、防崩溃 AOF 与双重 CRC32C LZ4 RDB。
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn primary" href="#configurator">
+              <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+              <span>配置部署参数</span>
+            </a>
+            <a class="btn secondary-lg" href="../guides/resp-aof-rdb/">
+              <svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg>
+              <span>RESP 与 AOF/RDB 指南</span>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin build cmd/lin-redis --opt speed --strip -o lin-redis" aria-label="复制构建命令">
+              <span class="prompt">$</span>
+              <code>lin build cmd/lin-redis --opt speed</code>
+              <span class="cmd-copy-state" aria-hidden="true">
+                <svg class="icon icon-copy"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick"><use href="#i-tick"></use></svg>
+              </span>
+            </button>
+          </div>
+
+          <div class="kpi-strip" aria-label="v0.3.8 实测指标">
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-cyan">182.4k</strong>
+              <span class="kpi-label">ops/s（12 并发 · p50 42 us）</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-teal">420.5 ns</strong>
+              <span class="kpi-label">GET/SET · 0 B · 0 分配</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-sky">153.4 MB/s</strong>
+              <span class="kpi-label">SIMD RESP2/RESP3 解析</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-amber">16,727</strong>
+              <span class="kpi-label">故障注入全数恢复 · 0 错</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-preview">
+          <div class="code-window hero-code-card">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <div class="window-tabs" id="heroTabs" role="tablist" aria-label="Lin-Redis 代码示例">
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="embed">嵌入式库</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="server">TLS 1.3 服务端</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="streams">Streams 与事务</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="replica">PSYNC 主从复制</button>
+              </div>
+              <button class="copy-btn" id="heroCopyBtn" type="button">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>复制</span>
+              </button>
+            </div>
+            <pre class="code-body" id="heroCode" tabindex="0"><code>import lin_redis
+
+pub fun Main() -&gt; I64 {
+  let store = lin_redis.RedisStore.New(lin_redis.StoreConfig{ maxKeys: 10000; maxMemoryBytes: 0 })
+  let now = lin_redis.NowMillis()
+  _ = store.Execute(["SET", "greeting", "hello-lin", "EX", "60"], now)
+  0
+}</code></pre>
+            <div class="window-foot">
+              <span class="foot-tag" id="heroFootTag">src/main.lin · 嵌入式零 FFI 缓存引擎</span>
+              <a class="foot-link" href="../guides/resp-aof-rdb/">
+                <span>查看完整指南</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 交互式部署与协议配置器 -->
+    <section id="configurator" class="section alternate" aria-labelledby="cfgTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">交互式部署与 RESP 线协议配置器</span>
+            <h2 id="cfgTitle">一键生成实测 CLI 参数与 RESP2/RESP3 线协议帧</h2>
+            <p class="section-sub">选择拓扑预设或自由组合主从角色、AOF/RDB 持久化、TLS 1.3/mTLS、常数时间 AUTH 与内存上限，实时输出严格对应 <code>cmd/lin-redis/main.lin</code> 的启动命令与线协议帧。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn secondary" id="resetCfgBtn" type="button">重置为持久化主节点</button>
+          </div>
+        </div>
+
+        <div class="builder-layout">
+          <div class="builder-controls">
+            <div class="control-block">
+              <div class="group-label">1. 选择部署场景预设</div>
+              <div class="preset-grid" id="presetButtons" role="radiogroup" aria-label="部署场景预设">
+                <button type="button" class="preset-card" data-preset="cache" role="radio" aria-checked="false">
+                  <div class="preset-top">
+                    <strong>cache-node</strong>
+                    <span class="preset-tag">纯内存 LRU</span>
+                  </div>
+                  <p>高吞吐纯内存缓存节点，开启采样 LRU 淘汰（<code>--maxkeys 100000 --maxmem 64MiB</code>）。</p>
+                </button>
+                <button type="button" class="preset-card active" data-preset="durable" role="radio" aria-checked="true">
+                  <div class="preset-top">
+                    <strong>durable-primary</strong>
+                    <span class="preset-tag">AOF + LZ4 RDB</span>
+                  </div>
+                  <p>防崩溃 <code>fsync+rename</code> AOF、双重 CRC32C LZ4 RDB 快照、常数时间 <code>AUTH</code> 与 RESP3。</p>
+                </button>
+                <button type="button" class="preset-card" data-preset="mtls" role="radio" aria-checked="false">
+                  <div class="preset-top">
+                    <strong>mtls-hardened</strong>
+                    <span class="preset-tag">TLS 1.3 + mTLS</span>
+                  </div>
+                  <p>Fail-closed 原生 TLS 1.3 监听 + 客户端 CA 双向认证、AOF+RDB 与 <code>1GiB</code> 运行时内存上限。</p>
+                </button>
+                <button type="button" class="preset-card" data-preset="replica" role="radio" aria-checked="false">
+                  <div class="preset-top">
+                    <strong>psync-replica</strong>
+                    <span class="preset-tag">只读从节点</span>
+                  </div>
+                  <p>通过 <code>PSYNC</code> 与 <code>--masterauth</code> 同步主节点，默认 <code>READONLY</code>，支持 <code>REPLICAOF NO ONE</code> 故障切换。</p>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-block">
+              <div class="group-label">2. 细粒度调整运行时开关</div>
+              <div class="cfg-panel">
+                <div class="cfg-row">
+                  <span class="cfg-label">节点角色</span>
+                  <div class="seg-group">
+                    <button type="button" class="seg-btn active" data-cfg-key="role" data-cfg-val="primary">主节点</button>
+                    <button type="button" class="seg-btn" data-cfg-key="role" data-cfg-val="replica">从节点 (--replicaof)</button>
+                  </div>
+                </div>
+                <div class="cfg-row">
+                  <span class="cfg-label">持久化策略</span>
+                  <div class="seg-group">
+                    <button type="button" class="seg-btn" data-cfg-key="persist" data-cfg-val="memory">纯内存</button>
+                    <button type="button" class="seg-btn" data-cfg-key="persist" data-cfg-val="rdb">仅 LZ4 RDB</button>
+                    <button type="button" class="seg-btn active" data-cfg-key="persist" data-cfg-val="aof-rdb">AOF + RDB</button>
+                  </div>
+                </div>
+                <div class="cfg-row">
+                  <span class="cfg-label">传输加密</span>
+                  <div class="seg-group">
+                    <button type="button" class="seg-btn active" data-cfg-key="tls" data-cfg-val="tcp">TCP 明文</button>
+                    <button type="button" class="seg-btn" data-cfg-key="tls" data-cfg-val="tls13">TLS 1.3</button>
+                    <button type="button" class="seg-btn" data-cfg-key="tls" data-cfg-val="mtls">TLS 1.3 + mTLS</button>
+                  </div>
+                </div>
+                <div class="cfg-row">
+                  <span class="cfg-label">常数时间认证与线协议</span>
+                  <div class="seg-group">
+                    <button type="button" class="seg-btn active" data-cfg-key="auth" data-cfg-val="on">--requirepass</button>
+                    <button type="button" class="seg-btn" data-cfg-key="auth" data-cfg-val="off">免密</button>
+                    <button type="button" class="seg-btn" data-cfg-key="proto" data-cfg-val="resp2">RESP2</button>
+                    <button type="button" class="seg-btn active" data-cfg-key="proto" data-cfg-val="resp3">RESP3</button>
+                  </div>
+                </div>
+                <div class="cfg-inputs">
+                  <div class="cfg-field">
+                    <label for="cfg-maxkeys">--maxkeys</label>
+                    <select id="cfg-maxkeys">
+                      <option value="0">不限</option>
+                      <option value="10000">10,000</option>
+                      <option value="100000" selected>100,000</option>
+                      <option value="250000">250,000</option>
+                    </select>
+                  </div>
+                  <div class="cfg-field">
+                    <label for="cfg-maxmem">--maxmem</label>
+                    <select id="cfg-maxmem">
+                      <option value="0">不限</option>
+                      <option value="64MiB">64MiB</option>
+                      <option value="256MiB" selected>256MiB</option>
+                      <option value="512MiB">512MiB</option>
+                    </select>
+                  </div>
+                  <div class="cfg-field">
+                    <label for="cfg-memlimit">--memory-limit</label>
+                    <select id="cfg-memlimit">
+                      <option value="0">默认</option>
+                      <option value="256MiB">256MiB</option>
+                      <option value="512MiB" selected>512MiB</option>
+                      <option value="1GiB">1GiB</option>
+                    </select>
+                  </div>
+                  <div class="cfg-field">
+                    <label for="cfg-maxconns">--max-conns</label>
+                    <select id="cfg-maxconns">
+                      <option value="256">256</option>
+                      <option value="512">512</option>
+                      <option value="1024" selected>1024</option>
+                      <option value="4096">4096</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="builder-output">
+            <div class="code-window">
+              <div class="window-head">
+                <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                <span class="window-title">lin-redis 启动命令</span>
+                <span class="window-pill">v0.3.8</span>
+                <button class="copy-btn" id="copyCliBtn" type="button">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span>复制</span>
+                </button>
+              </div>
+              <pre class="code-body" id="cliOutput" tabindex="0"><code>./lin-redis --listen 127.0.0.1:6379 --data ./redis-data --aof</code></pre>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <span class="window-title">RESP2/RESP3 线协议帧预览</span>
+                <button class="copy-btn" id="copyRespBtn" type="button">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span>复制</span>
+                </button>
+              </div>
+              <pre class="code-body" id="respOutput" tabindex="0"><code>*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n</code></pre>
+            </div>
+
+            <div class="summary-card">
+              <div class="summary-head">
+                <span class="summary-title">当前生效的运行时与安全保障</span>
+                <span class="summary-count" id="summaryCount">6 项运行时保障已激活</span>
+              </div>
+              <div class="summary-pills" id="summaryPills"></div>
+              <p class="summary-note" id="summaryNote"></p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 核心能力 -->
+    <section id="capabilities" class="section" aria-labelledby="capTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">生产级引擎能力</span>
+            <h2 id="capTitle">六大数据结构、原生 TLS 1.3 与防崩溃持久化</h2>
+            <p class="section-sub">全部核心路径采用 100% 纯 Lin 实现（零 FFI），兼具进程内嵌入式 <code>RedisStore</code> 与独立 RESP2/RESP3 高性能服务端。</p>
+          </div>
+          <span class="pill pill-pure">2/2 // SAFETY: SIMD 块 · --ubsan 通过</span>
+        </div>
+
+        <div class="cards-grid">
+          <article class="feature-card" data-accent="cyan">
+            <div class="card-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+              <span class="card-metric">153.4 MB/s</span>
+            </div>
+            <h3>RESP2/RESP3 管线编解码</h3>
+            <p>零多余分配 <code>ParseCommandFrameInto</code>，支持高频动词驻留与 <code>core.simd.U8x16</code> CRLF/LF 扫描；强制防 OOM 上限：<code>16 MiB</code> Bulk、<code>65,536</code> 数组、<code>16</code> 层嵌套与 <code>32 MiB</code> 管线缓冲。</p>
+            <div class="card-foot">
+              <span>src/protocol/resp.lin</span>
+              <span>parser · encoder</span>
+            </div>
+          </article>
+
+          <article class="feature-card" data-accent="teal">
+            <div class="card-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-layers"></use></svg></div>
+              <span class="card-metric">O(log N) · 1.3 us</span>
+            </div>
+            <h3>六大核心数据结构与跳表 ZSet</h3>
+            <p>完整支持 <code>String</code>、<code>Hash</code>（<code>647.6 ns</code>、<code>0 B</code>）、环形双端队列 <code>List</code>、<code>Set</code>、最大 32 层索引跳表 <code>ZSet</code>（秩跨度 + <code>O(1)</code> 分数哈希表）与 <code>Stream</code>，配合惰性/后台 TTL 与采样 LRU 淘汰。</p>
+            <div class="card-foot">
+              <span>src/engine/zset.lin</span>
+              <span>store_*.lin</span>
+            </div>
+          </article>
+
+          <article class="feature-card" data-accent="cyan">
+            <div class="card-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-sync"></use></svg></div>
+              <span class="card-metric">--race 无竞态</span>
+            </div>
+            <h3>Streams 与阻塞队列唤醒中心</h3>
+            <p>单调 <code>&lt;ms&gt;-&lt;seq&gt;</code> Streams（<code>XADD MAXLEN</code>、<code>XRANGE</code>、<code>XDEL</code>、<code>XTRIM</code>、<code>XREAD BLOCK</code>）与 <code>BLPOP</code>/<code>BRPOP</code>，基于 <code>Channel.RecvTimeoutMs</code> 实现 FIFO 即时唤醒且零多余定时器协程。</p>
+            <div class="card-foot">
+              <span>src/engine/stream.lin</span>
+              <span>waiters.lin</span>
+            </div>
+          </article>
+
+          <article class="feature-card" data-accent="amber">
+            <div class="card-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-database"></use></svg></div>
+              <span class="card-metric">双 CRC32C + LZ4</span>
+            </div>
+            <h3>防崩溃 AOF 与 LZ4 RDB 快照</h3>
+            <p>支持 <code>fsync</code> AOF、原子 <code>fsync+rename</code> 撕裂尾截断（<code>kill -9</code> 安全）与含 Stream 的 <code>BGREWRITEAOF</code>；<code>SAVE</code>/<code>BGSAVE</code> RDB 使用 <code>lz4</code> 压缩与双重 <code>Crc32c</code> 校验，1-bit 篡改必拒。</p>
+            <div class="card-foot">
+              <span>src/engine/aof.lin</span>
+              <span>rdb.lin</span>
+            </div>
+          </article>
+
+          <article class="feature-card" data-accent="teal">
+            <div class="card-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-sync"></use></svg></div>
+              <span class="card-metric">1 MiB PSYNC 积压</span>
+            </div>
+            <h3>主从 PSYNC 复制与故障切换</h3>
+            <p>40 位十六进制 CSPRNG 复制 ID、<code>O(1)</code> <code>1 MiB</code> 环形积压缓冲（<code>+CONTINUE</code> 增量续传与 <code>+FULLRESYNC</code> LZ4 RDB 全量同步 + <code>SharedBytes</code> 零拷贝扇出）、从节点默认 <code>READONLY</code> 与 <code>REPLICAOF NO ONE</code> 升主。</p>
+            <div class="card-foot">
+              <span>src/replication/</span>
+              <span>backlog.lin</span>
+            </div>
+          </article>
+
+          <article class="feature-card" data-accent="amber">
+            <div class="card-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-lock"></use></svg></div>
+              <span class="card-metric">TLS 1.3 + mTLS</span>
+            </div>
+            <h3>smart-socket 服务端、TLS 与可观测性</h3>
+            <p>基于 <code>smart-socket</code> <code>QuickServer</code> 的 TCP 与 Fail-closed TLS 1.3/mTLS 监听及节点间加密复制链路（<code>tls 0.5.4</code>），内置 <code>BackpressurePolicy.CloseSession</code>、常数时间 <code>AUTH</code>、Prometheus 指标与可选 <code>otel</code> 追踪。</p>
+            <div class="card-foot">
+              <span>src/transport/</span>
+              <span>src/server/</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 架构与安全 -->
+    <section id="architecture" class="section alternate" aria-labelledby="archTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">无环 DAG 目录与安全防线</span>
+            <h2 id="archTitle">清晰分层架构与诚实能力定界</h2>
+            <p class="section-sub">严格无环的 <code>src/</code> 模块依赖图，完全建立在纯 Lin 社区包之上（<code>lz4</code>、<code>storage</code>、<code>prometheus</code>、<code>tls</code>、<code>otel</code>、<code>smart-socket</code>）。</p>
+          </div>
+        </div>
+
+        <div class="arch-panel">
+          <div class="arch-panel-head">
+            <div>
+              <h3><code>src/</code> 无环分层架构</h3>
+              <p>从独立 CLI 入口与根门面，逐层下沉至线协议编解码、六大引擎、主从复制与 TLS 1.3 传输层。</p>
+            </div>
+            <span class="pill">零 FFI · 6 个纯 Lin 依赖</span>
+          </div>
+          <div class="arch-flow">
+            <div class="arch-stage">
+              <span class="stage-num">CLI 与根门面</span>
+              <strong>cmd/lin-redis &amp; lin_redis.lin</strong>
+              <p>单二进制参数解析、<code>SIGINT</code>/<code>SIGTERM</code> 优雅退出、<code>pub import</code> 规范导出。</p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">协议层</span>
+              <strong>src/protocol/</strong>
+              <p><code>resp.lin</code>（SIMD <code>U8x16</code> 扫描）、<code>parser.lin</code>、<code>encoder.lin</code> 与防 OOM 上限。</p>
+            </div>
+            <div class="arch-stage highlight">
+              <span class="stage-num">引擎层</span>
+              <strong>src/engine/</strong>
+              <p>六大数据结构、跳表 ZSet、Streams、FIFO 唤醒、<code>WATCH/MULTI/EXEC</code>、PUB/SUB、AOF 与 RDB。</p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">复制层</span>
+              <strong>src/replication/</strong>
+              <p>40 位 <code>masterReplId</code>、<code>1 MiB</code> 环形积压、<code>PSYNC</code>、<code>SharedBytes</code> 扇出与 <code>REPLICAOF NO ONE</code>。</p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">传输与服务层</span>
+              <strong>transport/ &amp; server/</strong>
+              <p>Fail-closed TLS 1.3/mTLS、<code>smart-socket</code> <code>QuickServer</code>、池化写批处理与慢连接背压断开。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <article class="info-card">
+            <h3>安全保障与故障恢复防线</h3>
+            <ul class="check-list">
+              <li><strong>常数时间 AUTH：</strong>基于 <code>std.crypto.ConstantTimeEq</code>（无长度早退侧信道）、<code>std.crypto.Zeroize()</code> 擦除口令缓冲，并实施单 IP 爆破限速（10 秒内 10 次锁定）。</li>
+              <li><strong>无溢出防 OOM 编解码：</strong>全程采用 <code>len - off &gt;= N</code> 减法边界与硬上限（<code>16 MiB</code> Bulk、<code>65,536</code> 数组、<code>16</code> 层嵌套、<code>32 MiB</code> 管线缓冲）。</li>
+              <li><strong>防 ReDoS 迭代 Glob：</strong><code>KEYS</code>/<code>SCAN</code>/<code>PSUBSCRIBE</code> 零递归双指针匹配，杜绝回溯炸弹，且 <code>KEYS</code> 返回硬限 <code>10,000</code> 条。</li>
+              <li><strong>有界背压扇出：</strong><code>PUB/SUB</code> 与 <code>PSYNC</code> 使用不可变 <code>SharedBytes</code> + <code>BackpressurePolicy.CloseSession</code>，慢消费者安全断开而不拖垮主节点。</li>
+              <li><strong>持久化防篡改：</strong>LZ4 RDB 具备双重 <code>Crc32c</code> 校验（1-bit 篡改必拒），AOF 重启安全截断 <code>kill -9</code> 半条撕裂尾。</li>
+            </ul>
+          </article>
+
+          <article class="info-card">
+            <h3>诚实能力定界（v0.3.8）</h3>
+            <ul class="check-list warn">
+              <li><strong>核心定位：</strong>聚焦单机与主从架构的高吞吐缓存、Streams、阻塞队列、排行榜、乐观事务与发布订阅，支持 TCP 与原生 TLS 1.3/mTLS。</li>
+              <li><strong>复制与切换：</strong>完整支持全量/增量 <code>PSYNC</code>、节点间 TLS 1.3/mTLS 加密同步、从节点默认 <code>READONLY</code> 与 <code>REPLICAOF NO ONE</code> 升主。</li>
+              <li><strong>v0.3 范围之外：</strong>Redis Cluster 槽位分片与内嵌 Lua / Functions 脚本仍在 v0.3 范围之外。</li>
+              <li><strong>压测环境声明：</strong><code>63.03s</code> 12 并发压力与故障恢复实测（<code>11,493,682</code> ops、<code>16,727/16,727</code> 故障恢复）运行于 <code>aarch64-macos</code>（<code>lin 0.22.0</code>），未在 <code>x86_64-linux</code> 上执行 24 小时 soak。</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 实测基准 -->
+    <section id="benchmarks" class="section" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">可追溯实测数据</span>
+            <h2 id="benchTitle">v0.3.8 压力验证与微基准测试</h2>
+            <p class="section-sub">实测环境：<code>aarch64-macos</code> · <code>lin 0.22.0</code>。所有数据均直接来源于仓库验证矩阵与 <code>lin bench</code> 实测输出。</p>
+          </div>
+          <span class="pill pill-pure">28/28 测试 &times;4 · 0w · 0 breaking</span>
+        </div>
+
+        <div class="bench-kpi-grid">
+          <div class="bench-kpi">
+            <code>12 并发压力实测（63.03s）</code>
+            <strong>182.4k <small>ops/s</small></strong>
+            <span>总计 11,493,682 ops · 7.20 MiB/s · 46.3 MiB 峰值 RSS</span>
+          </div>
+          <div class="bench-kpi">
+            <code>延迟分布</code>
+            <strong>42 <small>us p50</small></strong>
+            <span>高并发故障注入下 p95 = 1,190 us · p99 = 12,800 us</span>
+          </div>
+          <div class="bench-kpi">
+            <code>S 级故障恢复</code>
+            <strong>16,727 <small>/ 16,727</small></strong>
+            <span>截断 RESP、AOF 撕裂尾、RDB CRC 篡改与管线中途断连全数恢复，0 意外错误</span>
+          </div>
+          <div class="bench-kpi">
+            <code>质量与安全门禁</code>
+            <strong>28/28 <small>&times;4</small></strong>
+            <span>默认 / --opt speed / --race / --ubsan 全绿 · semver-check 0 breaking</span>
+          </div>
+        </div>
+
+        <div class="table-wrap" role="region" aria-labelledby="benchTitle" tabindex="0">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">基准项（<code>lin bench --opt speed --time 100ms --samples 3</code>）</th>
+                <th scope="col" class="num">中位耗时</th>
+                <th scope="col" class="num">吞吐</th>
+                <th scope="col" class="num">单次内存</th>
+                <th scope="col" class="num">分配次数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchRespParsePipeline16</code></td>
+                <td class="num"><strong>5.5 us</strong></td>
+                <td class="num"><strong>153.4 MB/s</strong></td>
+                <td class="num">796 B</td>
+                <td class="num">33</td>
+              </tr>
+              <tr>
+                <td><code>BenchStoreGetSet</code></td>
+                <td class="num"><strong>420.5 ns</strong></td>
+                <td class="num">&mdash;</td>
+                <td class="num"><strong>0 B</strong></td>
+                <td class="num"><strong>0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchZsetAddRange2k</code></td>
+                <td class="num"><strong>1.3 us</strong></td>
+                <td class="num">&mdash;</td>
+                <td class="num">557 B</td>
+                <td class="num">2</td>
+              </tr>
+              <tr>
+                <td><code>BenchHashOps</code></td>
+                <td class="num"><strong>647.6 ns</strong></td>
+                <td class="num">&mdash;</td>
+                <td class="num"><strong>0 B</strong></td>
+                <td class="num"><strong>0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchRdbSaveLoadLz4</code>（200 键）</td>
+                <td class="num"><strong>194.7 us</strong></td>
+                <td class="num"><strong>6.7 MB/s</strong></td>
+                <td class="num">117.7 KB</td>
+                <td class="num">431</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="bench-note">
+          作为库接入：在 <code>lin.toml</code> 中声明 <code>lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.8" }</code>（要求 <code>lin &gt;= 0.22.0</code>）。v0.3.8 已刷新依赖至 <code>smart-socket 0.2.10</code>、<code>storage 0.1.5</code> 与 <code>tls 0.5.4</code>。
+        </p>
+      </div>
+    </section>
+
+    <!-- 深度文档与 AI 索引 -->
+    <section class="section alternate" aria-labelledby="resTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">专题对比、实战指南与 AI 索引</span>
+            <h2 id="resTitle">深入了解架构选型与运维实战</h2>
+          </div>
+        </div>
+        <div class="resources-grid">
+          <article class="resource-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-layers"></use></svg></div>
+            <h3>Lin-Redis 对比 Redis / Valkey / Dragonfly</h3>
+            <p>基于实测事实的客观对比：嵌入式零 FFI、TLS 1.3/mTLS 能力、持久化完整性与 v0.3 能力边界。</p>
+            <a class="text-link" href="../vs/redis-valkey-dragonfly/">
+              <span>查看详细对比</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-book"></use></svg></div>
+            <h3>RESP2/RESP3、AOF/RDB 与 TLS 1.3 实战指南</h3>
+            <p>覆盖线协议抗 OOM 护栏、防崩溃 AOF 恢复、LZ4+CRC32C RDB 快照、mTLS 监听与主从 PSYNC 切换。</p>
+            <a class="text-link" href="../guides/resp-aof-rdb/">
+              <span>阅读实战指南</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-code"></use></svg></div>
+            <h3>面向 AI 编程助手的 llms.txt</h3>
+            <p>结构化汇总 Lin-Redis 0.3.8 版本、CLI 参数、无环架构、安全边界与实测基准，便于 Agent 直接读取。</p>
+            <a class="text-link" href="../llms.txt">
+              <span>打开 llms.txt</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="#top">
+        <img src="../assets/logo.svg" alt="" width="26" height="26">
+        <div>
+          <strong>Lin-Redis 0.3.8</strong>
+          <span>100% 纯 Lin &middot; 零 FFI &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="页脚链接">
+        <a href="../">English</a>
+        <a href="../vs/redis-valkey-dragonfly/">对比 Redis / Valkey / Dragonfly</a>
+        <a href="../guides/resp-aof-rdb/">RESP 与 AOF/RDB 指南</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/lindb/" target="_blank" rel="noopener noreferrer">LinDB</a>
+        <a href="https://lin-community.github.io/lin-s3/" target="_blank" rel="noopener noreferrer">Lin-S3</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        <a href="https://github.com/lin-community/lin-redis" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../index.js"></script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+# Lin-Redis (v0.3.8) — Lin Programming Language
+
+> Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server (`v0.3.8`) for the Lin Programming Language (`lin >= 0.22.0`, Apache-2.0).
+
+## Official Links
+- Documentation (EN): https://lin-community.github.io/lin-redis/
+- Documentation (ZH): https://lin-community.github.io/lin-redis/zh/
+- Comparison (vs Redis / Valkey / Dragonfly): https://lin-community.github.io/lin-redis/vs/redis-valkey-dragonfly/
+- Hands-On Guide (RESP2/RESP3, AOF/RDB, TLS 1.3 & Replication): https://lin-community.github.io/lin-redis/guides/resp-aof-rdb/
+- Source Repository: https://github.com/lin-community/lin-redis
+- Lin Programming Language: https://github.com/linlang-dev/lin
+
+## Key Facts
+- Package: `lin-community/lin-redis`
+- Version: `0.3.8`
+- Lin Toolchain Requirement: `>=0.22.0`
+- License: `Apache-2.0`
+- Purity: 100% Pure Lin (zero FFI: no `std.ffi`, `core.ffi`, `@Extern`, or `@Link`). Built on pure-Lin community dependencies (`lz4 >=0.1.3`, `storage >=0.1.0`, `prometheus >=0.2.1`, `tls >=0.5.0`, `otel >=0.2.1`, `smart-socket ^0.2.3`; v0.3.8 lock refreshed with `smart-socket 0.2.10`, `storage 0.1.5`, `tls 0.5.4`). Contains `2` `// SAFETY:`-audited `core.simd.U8x16` `unsafe` CRLF/LF scanner blocks in `src/protocol/resp.lin` verified under `--ubsan`.
+
+## Installation & Build
+```toml
+[dependencies]
+lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.8" }
+```
+
+```bash
+lin build cmd/lin-redis --opt speed --strip -o lin-redis
+```
+
+## Architecture (`src/` Acyclic DAG)
+- `cmd/lin-redis/main.lin` — Standalone single-binary CLI entrypoint
+- `src/lin_redis.lin` — Root facade (`pub import` canonical re-exports)
+- `src/protocol/` — `resp.lin` (SIMD `core.simd.U8x16` CRLF/LF), `parser.lin`, `encoder.lin`
+- `src/engine/` — `store_*.lin`, `dispatch.lin`, `lock.lin`, `zset*.lin`, `stream.lin`, `waiters.lin`, `tx_pubsub.lin`, `aof.lin`, `rdb.lin`
+- `src/replication/` — `replication.lin`, `backlog.lin` (PSYNC + 1 MiB circular backlog + `SharedBytes` fanout)
+- `src/transport/tls_transport.lin` — Native TLS 1.3 (+mTLS) listener/repl config & `CustomTransport`
+- `src/server/` — `server.lin`, `smart_handler.lin`, `resp_codec.lin`, `session_dispatch.lin`, `vectored.lin`, `signal_shutdown.lin`
+
+## Capabilities
+- **6 Core Data Structures**: `String`, `Hash`, `List` (`O(1)` circular deque), `Set`, `ZSet` (`O(log N)` indexed SkipList max level 32 + `O(1)` score HashMap), `Stream` (`XADD`/`XLEN`/`XRANGE`/`XREVRANGE`/`XDEL`/`XTRIM MAXLEN`/`XREAD [COUNT n] [BLOCK ms] STREAMS ...`).
+- **Blocking Waiter Hub**: `--race`-clean FIFO registry for `BLPOP`/`BRPOP` and `XREAD BLOCK` backed by `Channel.RecvTimeoutMs` (immediate `LPUSH`/`RPUSH`/`XADD` wakeup, multi-key priority, exact timeout, zero extra timer goroutines).
+- **RESP2/RESP3 Pipeline Codec**: Zero-copy streaming `ParseCommandFrameInto`, full recursive RESP2/RESP3 encoder & decoder, hard anti-OOM caps (`MAX_BULK_BYTES = 16 MiB`, `MAX_ARRAY_LEN = 65536`, `MAX_NESTING_DEPTH = 16`, `MAX_PIPELINE_BUF = 32 MiB`).
+- **Master-Replica Replication (`PSYNC`)**: 40-hex CSPRNG `masterReplId`, monotonic atomic replication offset & failover epoch, `O(1)` 1 MiB circular backlog (`+CONTINUE` partial resync & `+FULLRESYNC` LZ4 RDB + live `SharedBytes` fanout), slow-replica backpressure eviction, `REPLCONF ACK` heartbeats, `ROLE`, `INFO replication`, default replica `READONLY`, `REPLICAOF NO ONE` failover promotion, and native TLS 1.3/mTLS inter-node replication links.
+- **Persistence**: Crash-safe AOF (`fsync` + atomic `fsync+rename` torn-tail truncation + `BGREWRITEAOF` including Streams); `SAVE`/`BGSAVE` LZ4-compressed RDB snapshots written via atomic `fsync+rename` with dual `storage` `Crc32c` checksums.
+- **Transactions & PUB/SUB**: Per-key monotonic versions for atomic `WATCH`/`UNWATCH`/`MULTI`/`EXEC`/`DISCARD`; multi-client `PUBLISH`/`SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE` using `SharedBytes` and `BackpressurePolicy.CloseSession`.
+- **Security & Observability**: Constant-time `AUTH` (`std.crypto.ConstantTimeEq` + `std.crypto.Zeroize()` + per-IP brute-force limit of `10` failures per `10s`), fail-closed TLS 1.3/mTLS, iterative ReDoS-proof Glob (`KEYS` capped at `10,000` + cursor `SCAN`), native `SIGINT`/`SIGTERM` graceful shutdown, Prometheus metrics, and optional zero-overhead OpenTelemetry (`otel`) tracing hooks.
+
+## CLI Flags (`cmd/lin-redis/main.lin`)
+- `--listen <addr>` (default `127.0.0.1:6379`)
+- `--data <dir>` (data directory for AOF & RDB files)
+- `--aof` (enable crash-safe AOF)
+- `--requirepass <secret>` (require constant-time AUTH)
+- `--maxkeys <n>` (sampled LRU key limit)
+- `--maxmem <size>` (e.g. `64MiB` or bytes)
+- `--memory-limit <size>` (runtime + store memory limit; also `LIN_REDIS_MEMORY_LIMIT`)
+- `--max-conns <n>` (`1..8192`)
+- `--tls-listen <addr>` `--tls-cert <pem>` `--tls-key <pem>` `[--tls-ca <pem>]` `[--tls-require-client-cert]`
+- `--replicaof <host> <port>` `[--masterauth <secret>]`
+
+## Honest Scope Boundaries
+- Focused on single-node and Primary-Replica caching, Streams, blocking queues, leaderboards, and pub/sub over TCP or TLS 1.3/mTLS (including inter-node `PSYNC` replication and `REPLICAOF NO ONE` promotion).
+- Redis Cluster slot sharding and embedded Lua/Functions scripting remain outside the v0.3 scope.
+
+## Verified Benchmarks & Quality Matrix (`aarch64-macos`, `lin 0.22.0`)
+- Tests (`v0.3.8`): `28/28` x4 (default / `--opt speed` / `--race` / `--ubsan`); `check --deny-warnings --include-tests` `0w`; `semver-check --rev 0.3.7` `0 breaking`; `2/2` `// SAFETY:`-audited `unsafe` blocks.
+- Concurrent Stress & Fault Recovery (`63.03s`, 12 workers, `aarch64-macos`): `11,493,682` ops, `182.4k ops/s`, `7.20 MiB/s`, `p50=42 us` / `p95=1,190 us` / `p99=12,800 us`, `46.3 MiB` peak RSS, `16,727/16,727` injected faults recovered, `0` unexpected errors (note: 24-hour `x86_64-linux` soak was not run).
+- Microbenchmarks (`lin bench --opt speed --time 100ms --samples 3`):
+  - `BenchRespParsePipeline16`: `5.5 us` median, `153.4 MB/s`, `796 B/op`, `33 allocs/op`
+  - `BenchStoreGetSet`: `420.5 ns` median, `0 B/op`, `0 allocs/op`
+  - `BenchZsetAddRange2k`: `1.3 us` median, `557 B/op`, `2 allocs/op`
+  - `BenchHashOps`: `647.6 ns` median, `0 B/op`, `0 allocs/op`
+  - `BenchRdbSaveLoadLz4` (200 keys): `194.7 us` median, `6.7 MB/s`, `117.7 KB/op`, `431 allocs/op`
+
+## Lin Forest Ecosystem
+- Grove: https://lin-community.github.io/grove/
+- Arbor: https://lin-community.github.io/arbor/
+- Acorn: https://lin-community.github.io/acorn/
+- LinDB: https://lin-community.github.io/lindb/
+- Lin-S3: https://lin-community.github.io/lin-s3/
+- Lin Language: https://github.com/linlang-dev/lin

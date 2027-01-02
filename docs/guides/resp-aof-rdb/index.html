@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>RESP2/RESP3, AOF/RDB, TLS 1.3 &amp; PSYNC Replication Guide · Lin-Redis for Lin Programming Language</title>
+  <meta name="description" content="Hands-on operational guide for Lin-Redis 0.3.8 (Lin Programming Language / Lin Lang): RESP2/RESP3 anti-OOM framing, crash-safe AOF and dual-CRC32C LZ4 RDB persistence, fail-closed TLS 1.3/mTLS listeners, and Primary-Replica PSYNC failover.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-redis/guides/resp-aof-rdb/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-redis/guides/resp-aof-rdb/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-redis/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-redis/guides/resp-aof-rdb/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Lin-Redis · Lin Programming Language">
+  <meta property="og:title" content="RESP2/RESP3, AOF/RDB, TLS 1.3 &amp; PSYNC Guide — Lin-Redis 0.3.8">
+  <meta property="og:description" content="Step-by-step Lin-Redis 0.3.8 (Lin Lang) guide covering RESP2/RESP3 wire caps, crash-safe AOF + LZ4 RDB, native TLS 1.3/mTLS, and Primary-Replica PSYNC failover.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-redis/guides/resp-aof-rdb/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-redis/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="RESP2/RESP3, AOF/RDB &amp; TLS 1.3 Guide · Lin-Redis for Lin Programming Language">
+  <meta name="twitter:description" content="Hands-on guide for Lin-Redis 0.3.8 (Lin Lang): RESP2/RESP3 framing, crash-safe AOF + dual-CRC32C LZ4 RDB, TLS 1.3/mTLS, and PSYNC replication.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-redis/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "RESP2/RESP3, AOF/RDB, TLS 1.3 & PSYNC Replication Guide",
+    "description": "Hands-on operational guide for Lin-Redis 0.3.8 in the Lin Programming Language.",
+    "url": "https://lin-community.github.io/lin-redis/guides/resp-aof-rdb/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "Lin-Redis",
+      "softwareVersion": "0.3.8",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/lin-redis",
+      "url": "https://lin-community.github.io/lin-redis/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="32" height="32" alt="">
+        <span class="brand-word">Lin-Redis</span>
+        <span class="brand-ver">v0.3.8</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/redis-valkey-dragonfly/">Comparison</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">Lin-Redis</a>
+          <span>/</span>
+          <span>Guides</span>
+          <span>/</span>
+          <span>RESP, AOF/RDB &amp; TLS 1.3</span>
+        </div>
+
+        <h1>RESP2/RESP3 Wire Protocol, AOF + LZ4 RDB Persistence &amp; TLS 1.3 Replication</h1>
+        <p class="subpage-lead">
+          This hands-on guide walks through building <strong>Lin-Redis 0.3.8</strong> (for the <strong>Lin Programming Language</strong>, <code>lin &gt;= 0.22.0</code>), hardening RESP2/RESP3 framing, configuring crash-safe AOF and LZ4 RDB snapshots, enabling fail-closed TLS 1.3 / mTLS, and promoting a <code>PSYNC</code> replica.
+        </p>
+
+        <h2>1. Build &amp; Launch with AOF, AUTH, and TLS 1.3 / mTLS</h2>
+        <p>Compile the standalone pure-Lin binary with speed optimizations and launch with constant-time <code>AUTH</code>, crash-safe AOF, and a fail-closed TLS 1.3 / mTLS listener:</p>
+        <div class="code-window">
+          <div class="window-head">
+            <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            <span class="window-title">build-and-run.sh</span>
+            <button class="copy-btn copy-code-btn" type="button">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <pre class="code-body"><code># Build standalone single binary (requires Lin >= 0.22.0)
+lin build cmd/lin-redis --opt speed --strip -o lin-redis
+
+# Launch primary with AUTH, AOF + RDB directory, and TLS 1.3 / mTLS
+./lin-redis \
+  --listen 127.0.0.1:6379 \
+  --tls-listen 127.0.0.1:6380 \
+  --tls-cert server.crt --tls-key server.key \
+  --tls-ca client-ca.crt --tls-require-client-cert \
+  --data ./redis-data \
+  --aof \
+  --requirepass 'change-me-strong-secret' \
+  --maxkeys 100000 \
+  --maxmem 256MiB \
+  --memory-limit 512MiB \
+  --max-conns 1024</code></pre>
+        </div>
+
+        <div class="callout">
+          <strong>Fail-closed TLS validation:</strong> In <code>cmd/lin-redis/main.lin</code>, if any TLS flag is passed, <code>--tls-listen</code>, <code>--tls-cert</code>, and <code>--tls-key</code> are all mandatory. Passing <code>--tls-require-client-cert</code> requires a valid client root CA via <code>--tls-ca</code> so misconfigurations never silently downgrade to unauthenticated TLS.
+        </div>
+
+        <h2>2. RESP2/RESP3 Framing &amp; Anti-OOM Guardrails</h2>
+        <p>
+          <code>src/protocol/resp.lin</code> parses pipelined multibulk and inline commands using zero-copy <code>ParseCommandFrameInto</code>, hot-verb interning, and two <code>// SAFETY:</code>-audited <code>core.simd.U8x16</code> CRLF/LF scanners (benchmarked at <code>153.4 MB/s</code> in <code>BenchRespParsePipeline16</code>). Every frame is checked with overflow-safe subtraction bounds (<code>len - off &gt;= N</code>) and strict caps:
+        </p>
+        <ul>
+          <li><code>MAX_BULK_BYTES = 16 MiB</code> — rejects oversized bulk strings before allocation.</li>
+          <li><code>MAX_ARRAY_LEN = 65536</code> — caps multi-bulk argument arrays.</li>
+          <li><code>MAX_NESTING_DEPTH = 16</code> — prevents stack exhaustion on nested RESP3 maps, sets, and arrays.</li>
+          <li><code>MAX_PIPELINE_BUF = 32 MiB</code> — bounds per-connection pipeline buffers; stalled consumers hit <code>smart-socket</code> <code>BackpressurePolicy.CloseSession</code>.</li>
+        </ul>
+
+        <h2>3. Crash-Safe AOF &amp; Dual-CRC32C LZ4 RDB Persistence</h2>
+        <p>
+          Lin-Redis pairs an append-only log (<code>src/engine/aof.lin</code>) with compressed binary snapshots (<code>src/engine/rdb.lin</code>):
+        </p>
+        <ul>
+          <li><strong>AOF Torn-Tail Recovery:</strong> mutations are flushed with <code>fsync</code>. After an abrupt <code>kill -9</code>, startup detects any partial trailing frame and truncates it via atomic <code>fsync+rename</code>. Run <code>BGREWRITEAOF</code> to compact the log (including <code>Stream</code> entries).</li>
+          <li><strong>LZ4 + Dual-CRC32C RDB:</strong> <code>SAVE</code> and <code>BGSAVE</code> compress snapshot payloads with <code>lin-community/lz4</code>, write via atomic <code>fsync+rename</code>, and protect records with dual <code>storage</code> <code>Crc32c</code> checksums. Even a 1-bit flip or trailing garbage byte causes fail-closed rejection.</li>
+        </ul>
+
+        <h2>4. Primary-Replica PSYNC &amp; Failover Promotion</h2>
+        <p>Start a read-only replica pointing at the primary. Lin-Redis generates a 40-hex CSPRNG <code>masterReplId</code> and maintains an <code>O(1)</code> <code>1 MiB</code> circular replication backlog so brief disconnects resume via <code>+CONTINUE</code> instead of a full transfer:</p>
+        <div class="code-window">
+          <div class="window-head">
+            <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            <span class="window-title">replica-and-failover.sh</span>
+            <button class="copy-btn copy-code-btn" type="button">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <pre class="code-body"><code># Launch a read-only replica synchronizing from the primary
+./lin-redis \
+  --listen 127.0.0.1:6381 \
+  --data ./replica-data \
+  --replicaof 127.0.0.1 6379 \
+  --masterauth 'change-me-strong-secret'
+
+# Inspect replication state via any Redis CLI client
+redis-cli -p 6381 -a 'change-me-strong-secret' ROLE
+redis-cli -p 6381 -a 'change-me-strong-secret' INFO replication
+
+# Promote replica to writable primary during failover
+redis-cli -p 6381 -a 'change-me-strong-secret' REPLICAOF NO ONE</code></pre>
+        </div>
+
+        <h2>5. Embed <code>RedisStore</code> Directly in a Lin Service</h2>
+        <p>When you want sub-microsecond caching (<code>420.5 ns</code>, <code>0 B</code>, <code>0 allocs/op</code> in <code>BenchStoreGetSet</code>) with zero network serialization, import <code>lin_redis</code> directly:</p>
+        <div class="code-window">
+          <div class="window-head">
+            <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            <span class="window-title">embedded.lin</span>
+            <button class="copy-btn copy-code-btn" type="button">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <pre class="code-body"><code>import lin_redis
+
+pub fun Main() -&gt; I64 {
+	let store = lin_redis.RedisStore.New(lin_redis.StoreConfig{ maxKeys: 10000; maxMemoryBytes: 0 })
+	let now = lin_redis.NowMillis()
+	_ = store.Execute(["SET", "greeting", "hello-lin", "EX", "60"], now)
+	_ = store.Execute(["ZADD", "scores", "100", "alice", "250", "bob"], now)
+	let reply = store.Execute(["GET", "greeting"], now)
+	match reply.0 {
+		.Bulk(v) =&gt; Println(v)
+		_ =&gt; {}
+	}
+	0
+}</code></pre>
+        </div>
+
+        <p>
+          Explore the interactive <a href="../../#configurator" style="color:var(--brand);font-weight:600">Deployment &amp; RESP Configurator</a> or read the <a href="../../vs/redis-valkey-dragonfly/" style="color:var(--brand);font-weight:600">Lin-Redis vs Redis / Valkey / Dragonfly Comparison</a>.
+        </p>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/logo.svg" alt="" width="26" height="26">
+        <div>
+          <strong>Lin-Redis 0.3.8</strong>
+          <span>100% Pure Lin &middot; 0 FFI &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/redis-valkey-dragonfly/">vs Redis / Valkey / Dragonfly</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/lindb/" target="_blank" rel="noopener noreferrer">LinDB</a>
+        <a href="https://lin-community.github.io/lin-s3/" target="_blank" rel="noopener noreferrer">Lin-S3</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        <a href="https://github.com/lin-community/lin-redis" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js"></script>
+</body>
+</html>
