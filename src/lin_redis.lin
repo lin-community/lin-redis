@@ -1,147 +1,115 @@
 //! `lin-redis` root facade re-exporting public protocol, engine, replication, transport, and server APIs
-//! via Lin 0.22.0-rc.1 unified zero-wrapper `pub alias` canonical re-exports.
-//!
-//! WORKAROUND(lin 0.22.0-rc.1): `pub import lin_redis.<submod> { ... }` currently raises false
-//! `SEM031` when compiling a root package whose `lin.toml` `[package].name` contains a hyphen
-//! (`"lin-redis"` vs import prefix `"lin_redis"`). Using `pub alias` shares the exact same
-//! `0.22.0-rc.1` unified `AliasMeta` canonical identity erasure with zero wrapper codegen.
-
-import lin_redis.engine
-import lin_redis.protocol
-import lin_redis.replication
-import lin_redis.server
-import lin_redis.transport
+//! via Lin 0.22.0 zero-wrapper `pub import` canonical re-exports.
 
 // --- protocol ---
-pub alias RedisErr = protocol.RedisErr
-pub alias RespMapPair = protocol.RespMapPair
-pub alias RespValue = protocol.RespValue
-pub alias MAX_BULK_BYTES = protocol.MAX_BULK_BYTES
-pub alias MAX_ARRAY_LEN = protocol.MAX_ARRAY_LEN
-pub alias MAX_NESTING_DEPTH = protocol.MAX_NESTING_DEPTH
-pub alias MAX_PIPELINE_BUF = protocol.MAX_PIPELINE_BUF
-pub alias MAX_INLINE_LINE = protocol.MAX_INLINE_LINE
-pub alias ParseCommandFrameInto = protocol.ParseCommandFrameInto
-pub alias ParseCommandFrame = protocol.ParseCommandFrame
-pub alias ParseRespValue = protocol.ParseRespValue
-pub alias AppendCrlf = protocol.AppendCrlf
-pub alias AppendI64Ascii = protocol.AppendI64Ascii
-pub alias EncodeBulkInto = protocol.EncodeBulkInto
-pub alias EncodeCommandInto = protocol.EncodeCommandInto
-pub alias EncodeRespInto = protocol.EncodeRespInto
-pub alias FormatScore = protocol.FormatScore
+pub import lin_redis.protocol {
+	RedisErr
+	RespMapPair
+	RespValue
+	MAX_BULK_BYTES
+	MAX_ARRAY_LEN
+	MAX_NESTING_DEPTH
+	MAX_PIPELINE_BUF
+	MAX_INLINE_LINE
+	ParseCommandFrameInto
+	ParseCommandFrame
+	ParseRespValue
+	AppendCrlf
+	AppendI64Ascii
+	EncodeBulkInto
+	EncodeCommandInto
+	EncodeRespInto
+	FormatScore
+}
 
 // --- engine ---
-pub alias ZSetEntry = engine.ZSetEntry
-pub alias ZSet = engine.ZSet
-pub alias StreamId = engine.StreamId
-pub alias StreamField = engine.StreamField
-pub alias StreamEntry = engine.StreamEntry
-pub alias RedisStream = engine.RedisStream
-pub alias MAX_STREAM_FIELDS_PER_ENTRY = engine.MAX_STREAM_FIELDS_PER_ENTRY
-pub alias STREAM_ID_MAX_PART = engine.STREAM_ID_MAX_PART
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-155
-pub alias StoreLock = engine.StoreLock
-pub alias ListDeque = engine.ListDeque
-pub alias EntryValue = engine.EntryValue
-pub alias KeyEntry = engine.KeyEntry
-pub alias SnapshotItem = engine.SnapshotItem
-pub alias StoreConfig = engine.StoreConfig
-pub alias RedisMetrics = engine.RedisMetrics
-pub alias RedisStore = engine.RedisStore
-pub alias ParsedXRead = engine.ParsedXRead
-pub alias MAX_KEYS_RESULT = engine.MAX_KEYS_RESULT
-pub alias MAX_SCAN_COUNT = engine.MAX_SCAN_COUNT
-pub alias NowMillis = engine.NowMillis
-pub alias MatchGlob = engine.MatchGlob
-pub alias ParseXReadArgs = engine.ParseXReadArgs
-pub alias IsMutatingRedisCommand = engine.IsMutatingRedisCommand
-pub alias AofManager = engine.AofManager
-pub alias MAX_RDB_RAW_BYTES = engine.MAX_RDB_RAW_BYTES
-pub alias EncodeRdbBytes = engine.EncodeRdbBytes
-pub alias DecodeRdbBytes = engine.DecodeRdbBytes
-pub alias SaveRdbFile = engine.SaveRdbFile
-pub alias LoadRdbFile = engine.LoadRdbFile
+pub import lin_redis.engine {
+	ZSetEntry
+	ZSet
+	StreamId
+	StreamField
+	StreamEntry
+	RedisStream
+	MAX_STREAM_FIELDS_PER_ENTRY
+	STREAM_ID_MAX_PART
+	StoreLock
+	ListDeque
+	EntryValue
+	KeyEntry
+	SnapshotItem
+	StoreConfig
+	RedisMetrics
+	RedisStore
+	ParsedXRead
+	MAX_KEYS_RESULT
+	MAX_SCAN_COUNT
+	NowMillis
+	MatchGlob
+	ParseXReadArgs
+	IsMutatingRedisCommand
+	AofManager
+	MAX_RDB_RAW_BYTES
+	EncodeRdbBytes
+	DecodeRdbBytes
+	SaveRdbFile
+	LoadRdbFile
+	TxSession
+	MAX_TX_QUEUE
+	SUBSCRIBER_QUEUE_CAP
+}
+
 @When(BuildTarget.HAS_THREADS)
-pub alias WaiterHub = engine.WaiterHub
-@When(BuildTarget.HAS_THREADS)
-pub alias WaitOnNotifyChannel = engine.WaitOnNotifyChannel
-pub alias TxSession = engine.TxSession
-@When(BuildTarget.HAS_THREADS)
-pub alias SubHandle = engine.SubHandle
-@When(BuildTarget.HAS_THREADS)
-pub alias PubSubHub = engine.PubSubHub
-pub alias MAX_TX_QUEUE = engine.MAX_TX_QUEUE
-pub alias SUBSCRIBER_QUEUE_CAP = engine.SUBSCRIBER_QUEUE_CAP
+pub import lin_redis.engine { WaiterHub; WaitOnNotifyChannel; SubHandle; PubSubHub }
 
 // --- replication ---
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias ReplicaLink = replication.ReplicaLink
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias ReplicationManager = replication.ReplicationManager
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias MAX_REPL_BACKLOG_BYTES = replication.MAX_REPL_BACKLOG_BYTES
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias REPLICA_QUEUE_CAP = replication.REPLICA_QUEUE_CAP
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias GenerateReplId = replication.GenerateReplId
+pub import lin_redis.replication {
+	ReplicaLink
+	ReplicationManager
+	MAX_REPL_BACKLOG_BYTES
+	REPLICA_QUEUE_CAP
+	GenerateReplId
+}
 
 // --- transport ---
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RedisTlsConfig = transport.RedisTlsConfig
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RedisReplTlsConfig = transport.RedisReplTlsConfig
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RedisConn = transport.RedisConn
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RedisObservability = transport.RedisObservability
+pub import lin_redis.transport { RedisTlsConfig; RedisReplTlsConfig; RedisConn; RedisObservability }
 
 // --- server ---
-pub alias AuthRateLimiter = server.AuthRateLimiter
-pub alias ServerConfig = server.ServerConfig
+pub import lin_redis.server {
+	AuthRateLimiter
+	ServerConfig
+	MAX_AUTH_FAILS_PER_WINDOW
+	AUTH_WINDOW_MS
+	MAX_TRACKED_AUTH_IPS
+	VerifyAuthPassword
+	MEMORY_LIMIT_UNLIMITED
+	MemoryLimitReport
+	ParseMemoryLimitBytes
+	SupportsMemoryLimit
+	CurrentMemoryLimitBytes
+	ApplyMemoryLimitBytes
+	ApplyMemoryLimit
+	ConfigureRuntimeAndStoreMemoryLimit
+}
+
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RedisServer = server.RedisServer
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RespWriteBufferPool = server.RespWriteBufferPool
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RespStaticFrames = server.RespStaticFrames
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RespCommandBatch = server.RespCommandBatch
-pub alias MAX_AUTH_FAILS_PER_WINDOW = server.MAX_AUTH_FAILS_PER_WINDOW
-pub alias AUTH_WINDOW_MS = server.AUTH_WINDOW_MS
-pub alias MAX_TRACKED_AUTH_IPS = server.MAX_TRACKED_AUTH_IPS
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RESP_BUFFER_POOL_MAX_ITEMS = server.RESP_BUFFER_POOL_MAX_ITEMS
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RESP_BUFFER_POOL_MAX_CAP = server.RESP_BUFFER_POOL_MAX_CAP
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RESP_MAX_BATCH_COMMANDS = server.RESP_MAX_BATCH_COMMANDS
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias RESP_VECTORED_BULK_THRESHOLD = server.RESP_VECTORED_BULK_THRESHOLD
-pub alias VerifyAuthPassword = server.VerifyAuthPassword
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias NewRespBatchProtocol = server.NewRespBatchProtocol
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias AppendRespSegments = server.AppendRespSegments
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias WriteRespSegments = server.WriteRespSegments
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias WriteRespBulkVectored = server.WriteRespBulkVectored
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias WriteRespPairVectored = server.WriteRespPairVectored
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias WriteRespValueVectored = server.WriteRespValueVectored
-pub alias MEMORY_LIMIT_UNLIMITED = server.MEMORY_LIMIT_UNLIMITED
-pub alias MemoryLimitReport = server.MemoryLimitReport
-pub alias ParseMemoryLimitBytes = server.ParseMemoryLimitBytes
-pub alias SupportsMemoryLimit = server.SupportsMemoryLimit
-pub alias CurrentMemoryLimitBytes = server.CurrentMemoryLimitBytes
-pub alias ApplyMemoryLimitBytes = server.ApplyMemoryLimitBytes
-pub alias ApplyMemoryLimit = server.ApplyMemoryLimit
-pub alias ConfigureRuntimeAndStoreMemoryLimit = server.ConfigureRuntimeAndStoreMemoryLimit
+pub import lin_redis.server {
+	RedisServer
+	RespWriteBufferPool
+	RespStaticFrames
+	RespCommandBatch
+	RESP_BUFFER_POOL_MAX_ITEMS
+	RESP_BUFFER_POOL_MAX_CAP
+	RESP_MAX_BATCH_COMMANDS
+	RESP_VECTORED_BULK_THRESHOLD
+	NewRespBatchProtocol
+	AppendRespSegments
+	WriteRespSegments
+	WriteRespBulkVectored
+	WriteRespPairVectored
+	WriteRespValueVectored
+}
+
 @When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
-pub alias SignalShutdownGuard = server.SignalShutdownGuard
-@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
-pub alias InstallSignalShutdown = server.InstallSignalShutdown
-@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
-pub alias StartSignalShutdownLoop = server.StartSignalShutdownLoop
+pub import lin_redis.server { SignalShutdownGuard; InstallSignalShutdown; StartSignalShutdownLoop }

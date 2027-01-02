@@ -126,24 +126,25 @@ fun WriteEntryToRdb(raw: List[U8], key: String, e: KeyEntry) {
 
 /// Serializes all live store entries into an `lz4`-compressed, dual-`Crc32c`-protected RDB blob.
 pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
-	store.lock.Lock()
-	let st = store.inner
-	let raw = List[U8].WithCapacity(256 + (*st).data.Len() * 64)
-	storage.AppendU32LE(raw, 0u32) // placeholder for live count
-	var liveCount: I64 = 0
-	for k, e in (*st).data {
-		if e.expiresAtMs == 0 || nowMs < e.expiresAtMs {
-			WriteEntryToRdb(raw, k, e)
-			liveCount += 1
+	let raw = store.lock.With { _ =>
+		let st = store.inner
+		let buf = List[U8].WithCapacity(256 + (*st).data.Len() * 64)
+		storage.AppendU32LE(buf, 0u32)
+		var liveCount: I64 = 0
+		for k, e in (*st).data {
+			// placeholder for live count
+			if e.expiresAtMs == 0 || nowMs < e.expiresAtMs {
+				WriteEntryToRdb(buf, k, e)
+				liveCount += 1
+			}
 		}
+		let lc = liveCount as U32
+		buf[0] = (lc & 0xFFu32) as U8
+		buf[1] = ((lc >> 8u32) & 0xFFu32) as U8
+		buf[2] = ((lc >> 16u32) & 0xFFu32) as U8
+		buf[3] = ((lc >> 24u32) & 0xFFu32) as U8
+		buf
 	}
-	store.lock.Unlock()
-
-	let lc = liveCount as U32
-	raw[0] = (lc & 0xFFu32) as U8
-	raw[1] = ((lc >> 8u32) & 0xFFu32) as U8
-	raw[2] = ((lc >> 16u32) & 0xFFu32) as U8
-	raw[3] = ((lc >> 24u32) & 0xFFu32) as U8
 
 	let rawSlice = raw.AsSlice()
 	let rawCrc = storage.Crc32c(rawSlice)
@@ -171,8 +172,119 @@ pub fun EncodeRdbBytes(store: RedisStore, nowMs: I64) -> List[U8] {
 	out
 }
 
+fun DecodeStreamValue(rs: Slice[U8], start: I64) -> struct(EntryValue, I64) ! protocol.RedisErr {
+	let lastMs = try ReadU64Checked(rs, start) as I64
+	let lastSeq = try ReadU64Checked(rs, start + 8) as I64
+	let n = try ReadU32Checked(rs, start + 16) as I64
+	var pos = start + 20
+	if lastMs < 0 || lastSeq < 0 || n < 0 || n > 10_000_000 || n > (rs.Len() - pos) / 20 {
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid stream header or entry count"))
+	}
+	let sr = RedisStream.WithLastId(lastMs, lastSeq)
+	var j: I64 = 0
+	for j < n {
+		let ems = try ReadU64Checked(rs, pos) as I64
+		let eseq = try ReadU64Checked(rs, pos + 8) as I64
+		let fc = try ReadU32Checked(rs, pos + 16) as I64
+		pos += 20
+		if ems < 0 || eseq < 0 || fc < 0 || fc > MAX_STREAM_FIELDS_PER_ENTRY || fc > (rs.Len() - pos) / 8 {
+			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid stream entry or field count"))
+		}
+		let fields = List[StreamField].WithCapacity(fc)
+		var fi: I64 = 0
+		for fi < fc {
+			let fk = try ReadStrU32Checked(rs, pos)
+			let fv = try ReadStrU32Checked(rs, fk.1)
+			fields.Push(StreamField{ key: fk.0; val: fv.0 })
+			pos = fv.1
+			fi += 1
+		}
+		sr.RestoreEntry(StreamEntry{ id: StreamId{ ms: ems; seq: eseq }; fields: fields })
+		j += 1
+	}
+	.Ok(.(EntryValue.Stream(sr), pos))
+}
+
+fun DecodeEntryValue(rs: Slice[U8], tag: U8, start: I64) -> struct(EntryValue, I64) ! protocol.RedisErr {
+	var pos = start
+	if tag == RDB_TAG_STR {
+		let sp = try ReadStrU32Checked(rs, pos)
+		return .Ok(.(EntryValue.Str(sp.0), sp.1))
+	}
+	if tag == RDB_TAG_HASH {
+		let n = try ReadU32Checked(rs, pos) as I64
+		pos += 4
+		if n < 0 || n > (rs.Len() - pos) / 8 {
+			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid hash entry count"))
+		}
+		let hm: Map[String, String] = [:]
+		var j: I64 = 0
+		for j < n {
+			let fp = try ReadStrU32Checked(rs, pos)
+			let vp = try ReadStrU32Checked(rs, fp.1)
+			hm.Set(fp.0, vp.0)
+			pos = vp.1
+			j += 1
+		}
+		return .Ok(.(EntryValue.Hash(hm), pos))
+	}
+	if tag == RDB_TAG_LIST {
+		let n = try ReadU32Checked(rs, pos) as I64
+		pos += 4
+		if n < 0 || n > (rs.Len() - pos) / 4 {
+			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid list entry count"))
+		}
+		let dq = ListDeque.New()
+		var j: I64 = 0
+		for j < n {
+			let ep = try ReadStrU32Checked(rs, pos)
+			dq.PushRight(ep.0)
+			pos = ep.1
+			j += 1
+		}
+		return .Ok(.(EntryValue.List(dq), pos))
+	}
+	if tag == RDB_TAG_SET {
+		let n = try ReadU32Checked(rs, pos) as I64
+		pos += 4
+		if n < 0 || n > (rs.Len() - pos) / 4 {
+			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid set entry count"))
+		}
+		let sm: Map[String, Bool] = [:]
+		var j: I64 = 0
+		for j < n {
+			let mp = try ReadStrU32Checked(rs, pos)
+			sm.Set(mp.0, true)
+			pos = mp.1
+			j += 1
+		}
+		return .Ok(.(EntryValue.Set(sm), pos))
+	}
+	if tag == RDB_TAG_ZSET {
+		let n = try ReadU32Checked(rs, pos) as I64
+		pos += 4
+		if n < 0 || n > (rs.Len() - pos) / 12 {
+			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid zset entry count"))
+		}
+		let zs = ZSet.New()
+		var j: I64 = 0
+		for j < n {
+			let mp = try ReadStrU32Checked(rs, pos)
+			let bits = try ReadU64Checked(rs, mp.1)
+			_ = zs.Add(mp.0, F64.FromBits(bits), false, false, false, false)
+			pos = mp.1 + 8
+			j += 1
+		}
+		return .Ok(.(EntryValue.ZSet(zs), pos))
+	}
+	if tag == RDB_TAG_STREAM {
+		return DecodeStreamValue(rs, pos)
+	}
+	.Err(protocol.RedisErr.New("ERR", "corrupt RDB: unknown entry tag"))
+}
+
 /// Verifies magic + dual `Crc32c`, LZ4-decompresses, and restores an RDB blob into `store`.
-/// Any 1-bit flip in header or compressed payload immediately returns `.Err(...)`.
+/// Any 1-bit flip, truncation, or trailing payload byte immediately returns `.Err(...)`.
 pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! protocol.RedisErr {
 	if data.Len() < RDB_HEADER_LEN {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: file shorter than 24B header"))
@@ -185,7 +297,7 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 	let compLen = try ReadU32Checked(data, 12) as I64
 	let storedRawCrc = try ReadU32Checked(data, 16)
 	let storedFileCrc = try ReadU32Checked(data, 20)
-	if rawLen < 0 || rawLen > MAX_RDB_RAW_BYTES || compLen < 0 || data.Len() - RDB_HEADER_LEN != compLen {
+	if rawLen < 4 || rawLen > MAX_RDB_RAW_BYTES || compLen < 0 || data.Len() - RDB_HEADER_LEN != compLen {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid length fields"))
 	}
 	var fcrc = storage.Crc32cUpdate(0xFFFFFFFFu32, data[0..20])
@@ -215,7 +327,8 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 
 	let rs = raw.AsSlice()
 	let count = try ReadU32Checked(rs, 0) as I64
-	if count < 0 || count > 10_000_000 {
+	let maxEntries = (rs.Len() - 4) / 13
+	if count < 0 || count > 10_000_000 || count > maxEntries {
 		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid entry count"))
 	}
 	let items = List[SnapshotItem].WithCapacity(count)
@@ -226,103 +339,20 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 		pos = kp.1
 		let expMs = try ReadU64Checked(rs, pos) as I64
 		pos += 8
+		if expMs < 0 {
+			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: negative expiry timestamp"))
+		}
 		if rs.Len() - pos < 1 {
 			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: truncated value tag"))
 		}
 		let tag = rs[pos]
 		pos += 1
-		let val = if tag == RDB_TAG_STR {
-			let sp = try ReadStrU32Checked(rs, pos)
-			pos = sp.1
-			EntryValue.Str(sp.0)
-		} else if tag == RDB_TAG_HASH {
-			let n = try ReadU32Checked(rs, pos) as I64
-			pos += 4
-			let hm: Map[String, String] = [:]
-			var j: I64 = 0
-			for j < n {
-				let fp = try ReadStrU32Checked(rs, pos)
-				let vp = try ReadStrU32Checked(rs, fp.1)
-				hm.Set(fp.0, vp.0)
-				pos = vp.1
-				j += 1
-			}
-			EntryValue.Hash(hm)
-		} else if tag == RDB_TAG_LIST {
-			let n = try ReadU32Checked(rs, pos) as I64
-			pos += 4
-			let dq = ListDeque.New()
-			var j: I64 = 0
-			for j < n {
-				let ep = try ReadStrU32Checked(rs, pos)
-				dq.PushRight(ep.0)
-				pos = ep.1
-				j += 1
-			}
-			EntryValue.List(dq)
-		} else if tag == RDB_TAG_SET {
-			let n = try ReadU32Checked(rs, pos) as I64
-			pos += 4
-			let sm: Map[String, Bool] = [:]
-			var j: I64 = 0
-			for j < n {
-				let mp = try ReadStrU32Checked(rs, pos)
-				sm.Set(mp.0, true)
-				pos = mp.1
-				j += 1
-			}
-			EntryValue.Set(sm)
-		} else if tag == RDB_TAG_ZSET {
-			let n = try ReadU32Checked(rs, pos) as I64
-			pos += 4
-			let zs = ZSet.New()
-			var j: I64 = 0
-			for j < n {
-				let mp = try ReadStrU32Checked(rs, pos)
-				let bits = try ReadU64Checked(rs, mp.1)
-				_ = zs.Add(mp.0, F64.FromBits(bits), false, false, false, false)
-				pos = mp.1 + 8
-				j += 1
-			}
-			EntryValue.ZSet(zs)
-		} else if tag == RDB_TAG_STREAM {
-			let lastMs = try ReadU64Checked(rs, pos) as I64
-			let lastSeq = try ReadU64Checked(rs, pos + 8) as I64
-			let n = try ReadU32Checked(rs, pos + 16) as I64
-			pos += 20
-			if n < 0 || n > 10_000_000 {
-				return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid stream entry count"))
-			}
-			let sr = RedisStream.WithLastId(lastMs, lastSeq)
-			var j: I64 = 0
-			for j < n {
-				let ems = try ReadU64Checked(rs, pos) as I64
-				let eseq = try ReadU64Checked(rs, pos + 8) as I64
-				let fc = try ReadU32Checked(rs, pos + 16) as I64
-				pos += 20
-				if fc < 0 || fc > MAX_STREAM_FIELDS_PER_ENTRY {
-					return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: invalid stream field count"))
-				}
-				let fields = List[StreamField].WithCapacity(fc)
-				var fi: I64 = 0
-				for fi < fc {
-					let fk = try ReadStrU32Checked(rs, pos)
-					let fv = try ReadStrU32Checked(rs, fk.1)
-					fields.Push(StreamField{ key: fk.0; val: fv.0 })
-					pos = fv.1
-					fi += 1
-				}
-				sr.RestoreEntry(StreamEntry{ id: StreamId{ ms: ems; seq: eseq }; fields: fields })
-				j += 1
-			}
-			EntryValue.Stream(sr)
-		} else {
-			return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: unknown entry tag"))
-		}
+		let vp = try DecodeEntryValue(rs, tag, pos)
+		pos = vp.1
 		items.Push(SnapshotItem{
 			key: kp.0
 			entry: KeyEntry{
-				val: val
+				val: vp.0
 				expiresAtMs: expMs
 				lastAccessTick: 0
 				version: 0
@@ -331,21 +361,17 @@ pub fun DecodeRdbBytes(store: RedisStore, data: Slice[U8], nowMs: I64) -> I64 ! 
 		})
 		i += 1
 	}
+	if pos != rs.Len() {
+		return .Err(protocol.RedisErr.New("ERR", "corrupt RDB: trailing bytes in decompressed payload"))
+	}
 	store.RestoreAll(items, nowMs)
 	.Ok(items.Len())
 }
 
 pub fun SaveRdbFile(store: RedisStore, path: String, nowMs: I64) -> I64 ! protocol.RedisErr {
 	let blob = EncodeRdbBytes(store, nowMs)
-	let tmpPath = path + ".tmp"
-	match fs.WriteBytes(tmpPath, blob.AsSlice()) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(protocol.RedisErr.New("ERR", "RDB write failed: " + e.ToString()))
-	}
-	match fs.Rename(tmpPath, path) {
-		.Ok(_) => .Ok(blob.Len())
-		.Err(e) => .Err(protocol.RedisErr.New("ERR", "RDB rename failed: " + e.ToString()))
-	}
+	try WriteFileAtomicSync(path, path + ".tmp", blob.AsSlice(), "RDB save")
+	.Ok(blob.Len())
 }
 
 pub fun LoadRdbFile(store: RedisStore, path: String, nowMs: I64) -> I64 ! protocol.RedisErr {

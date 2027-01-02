@@ -2,10 +2,10 @@ English | [简体中文](README.zh-CN.md)
 
 # lin-redis
 
-**Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server (`v0.3.0`) — powered by `smart-socket` unified RESP2/RESP3 TCP/TLS 1.3 (`Protocol`, `SharedBytes`, pooled write batching, slow-client output buffer backpressure protection), native TLS 1.3 (+ optional mTLS) client & inter-node replication links (`tls 0.5.0`), Redis Streams (`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`), blocking list pops (`BLPOP`/`BRPOP`), Master-Replica `PSYNC` full RDB + incremental replication with `READONLY` & `REPLICAOF NO ONE` failover, all 6 data structures, TTL + LRU eviction, `WATCH`/`MULTI`/`EXEC`, `PUB/SUB`, crash-safe AOF + `lz4`/`Crc32c` RDB, constant-time `AUTH`, Prometheus metrics, and OpenTelemetry tracing.**
+**Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server (`v0.3.7`) — powered by `smart-socket` unified RESP2/RESP3 TCP/TLS 1.3 (`Protocol`, `SharedBytes`, pooled write batching, slow-client output buffer backpressure protection), native TLS 1.3 (+ optional mTLS) client & inter-node replication links (`tls 0.5.4`), Redis Streams (`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`), blocking list pops (`BLPOP`/`BRPOP`), Master-Replica `PSYNC` full RDB + incremental replication with `READONLY` & `REPLICAOF NO ONE` failover, all 6 data structures, TTL + LRU eviction, `WATCH`/`MULTI`/`EXEC`, `PUB/SUB`, crash-safe `fsync+rename` AOF + `lz4`/`Crc32c` RDB, constant-time `AUTH`, Prometheus metrics, and OpenTelemetry tracing.**
 
-- **100% Pure Safe Lin**: Zero `unsafe`, zero FFI (`std.ffi` / `@Extern` / `@Link`), built cleanly on pure-Lin community dependencies (`lz4`, `storage`, `prometheus`, `tls`, `otel`, `smart-socket`).
-- **Embeddable Library + Tiny Single Binary**: Embed `lin_redis.RedisStore` / `RedisServer` in any Lin service, or run the standalone `lin-redis` v0.3.0 binary.
+- **100% Pure Lin (Zero FFI)**: Zero FFI (`std.ffi` / `core.ffi` / `@Extern` / `@Link`), built cleanly on pure-Lin community dependencies (`lz4`, `storage`, `prometheus`, `tls`, `otel`, `smart-socket`), with `2` `// SAFETY:`-audited `core.simd.U8x16` `unsafe` CRLF/LF scanner blocks in `src/protocol/resp.lin` verified under `--ubsan`.
+- **Embeddable Library + Tiny Single Binary**: Embed `lin_redis.RedisStore` / `RedisServer` in any Lin service, or run the standalone `lin-redis` v0.3.7 binary.
 
 ## Installation
 
@@ -13,35 +13,35 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.0" }
+lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.7" }
 ```
 
 ## Architecture & Directory Layout (`src/` Acyclic DAG)
 
 ```text
 lin-redis/
-├── cmd/lin-redis/main.lin       # Standalone CLI binary
+├── cmd/lin-redis/main.lin          # Standalone CLI binary
 └── src/
-    ├── lin_redis.lin            # Root facade re-exporting public APIs
-    ├── protocol/resp.lin        # RESP2/RESP3 streaming pipeline codec
-    ├── engine/                  # store, zset, stream, waiters, tx_pubsub, persist
-    ├── replication/replication.lin # Master-replica PSYNC + 1 MiB backlog + SharedBytes fanout
+    ├── lin_redis.lin               # Root facade (`pub import` canonical re-exports)
+    ├── protocol/                   # resp.lin (SIMD CRLF/LF), parser.lin, encoder.lin
+    ├── engine/                     # store_*.lin, dispatch.lin, lock.lin, zset*.lin, stream.lin, waiters.lin, tx_pubsub.lin, aof.lin, rdb.lin
+    ├── replication/                # replication.lin, backlog.lin (PSYNC + 1 MiB backlog + SharedBytes fanout)
     ├── transport/tls_transport.lin # Native TLS 1.3 (+mTLS) listener/repl config & CustomTransport
-    └── server/                  # server.lin, smart_redis.lin (smart-socket RESP2/RESP3 adapter)
+    └── server/                     # server.lin, smart_handler.lin, resp_codec.lin, session_dispatch.lin, vectored.lin, signal_shutdown.lin
 ```
 
 | Module | File | Capabilities |
 | :--- | :--- | :--- |
-| RESP2/RESP3 Pipeline Codec | `src/protocol/resp.lin` | Zero-copy streaming `ParseCommandFrameInto` (multibulk + inline + hot-verb interning), full recursive RESP2/RESP3 (`+`/`-`/`:`/`$`/`*`/`_`/`#`/`,`/`%`/`~`/`>`) encoder & decoder, hard anti-OOM caps (`MAX_BULK_BYTES = 16 MiB`, `MAX_ARRAY_LEN = 65536`, `MAX_NESTING_DEPTH = 16`, `MAX_PIPELINE_BUF = 32 MiB`) |
-| SkipList `ZSet` | `src/engine/zset.lin` | `O(log N)` indexed SkipList (max level 32, rank spans, doubly-linked level 0) + `O(1)` score HashMap: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`), `ZREM`, `ZSCORE`, `ZRANK`/`ZREVRANK`, `ZRANGE`/`ZREVRANGE`, `ZRANGEBYSCORE`, `ZINCRBY`, `ZCARD`, `ZCOUNT`, `ZPOPMIN`/`ZPOPMAX` |
-| Redis Streams | `src/engine/stream.lin` | Strict monotonic Unix epoch ms `<ms>-<seq>` auto-ID (`*`, `>= 1_700_000_000_000` with rollback guard) and explicit ID validation, `XADD` (`MAXLEN`), `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM MAXLEN`, `XREAD [COUNT n] [BLOCK ms] STREAMS ...`, full RDB (`RDB_TAG_STREAM`) & AOF rewrite persistence |
+| RESP2/RESP3 Pipeline Codec | `src/protocol/resp.lin`, `parser.lin`, `encoder.lin` | Zero-copy streaming `ParseCommandFrameInto` (multibulk + inline + hot-verb interning + `core.simd.U8x16` CRLF/LF scanners), full recursive RESP2/RESP3 (`+`/`-`/`:`/`$`/`*`/`_`/`#`/`,`/`%`/`~`/`>`) encoder & decoder, hard anti-OOM caps (`MAX_BULK_BYTES = 16 MiB`, `MAX_ARRAY_LEN = 65536`, `MAX_NESTING_DEPTH = 16`, `MAX_PIPELINE_BUF = 32 MiB`) |
+| SkipList `ZSet` | `src/engine/zset.lin`, `zset_query.lin` | `O(log N)` indexed SkipList (max level 32, rank spans, doubly-linked level 0) + `O(1)` score HashMap: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`), `ZREM`, `ZSCORE`, `ZRANK`/`ZREVRANK`, `ZRANGE`/`ZREVRANGE`, `ZRANGEBYSCORE`, `ZINCRBY`, `ZCARD`, `ZCOUNT`, `ZPOPMIN`/`ZPOPMAX` |
+| Redis Streams | `src/engine/stream.lin`, `store_stream.lin` | Strict monotonic Unix epoch ms `<ms>-<seq>` auto-ID (`*`, `>= 1_700_000_000_000` with rollback guard) and explicit ID validation, `XADD` (`MAXLEN`), `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM MAXLEN`, `XREAD [COUNT n] [BLOCK ms] STREAMS ...`, full RDB (`RDB_TAG_STREAM`) & AOF rewrite persistence |
 | Blocking Waiter Hub | `src/engine/waiters.lin` | `--race`-clean FIFO waiter registry for `BLPOP` / `BRPOP` and `XREAD BLOCK` backed by `Channel.RecvTimeoutMs` (immediate `LPUSH`/`RPUSH`/`XADD` wakeup, multi-key priority, exact timeout, zero extra timer goroutines) |
-| Master-Replica Replication | `src/replication/replication.lin` | 40-hex CSPRNG `masterReplId`, monotonic atomic replication offset & failover epoch, O(1) 1 MiB circular backlog for `PSYNC` (`+CONTINUE` partial resync & `+FULLRESYNC` LZ4 RDB snapshot + live incremental `SharedBytes` zero-copy fanout), slow-replica backpressure eviction, `REPLCONF ACK` heartbeats, `ROLE`, `INFO replication`, default replica `READONLY`, and `REPLICAOF NO ONE` failover promotion |
+| Master-Replica Replication | `src/replication/replication.lin`, `backlog.lin` | 40-hex CSPRNG `masterReplId`, monotonic atomic replication offset & failover epoch, O(1) 1 MiB circular backlog for `PSYNC` (`+CONTINUE` partial resync & `+FULLRESYNC` LZ4 RDB snapshot + live incremental `SharedBytes` zero-copy fanout), slow-replica backpressure eviction, `REPLCONF ACK` heartbeats, `ROLE`, `INFO replication`, default replica `READONLY`, and `REPLICAOF NO ONE` failover promotion |
 | Native TLS 1.3 & OTel | `src/transport/tls_transport.lin` | Fail-closed `RedisTlsConfig` & inter-node `RedisReplTlsConfig` (`certPem`/`keyPem` + optional mTLS `requireClientAuth`/`clientRootCaPem`), `BuildTlsCustomTransport` single-owner `smart-socket` TLS 1.3 adapter, unified `RedisConn` (`Plain | Tls`), and optional zero-overhead OpenTelemetry (`otel`) tracing hooks |
-| 6-Type Store & Eviction | `src/engine/store.lin` | `String`, `Hash`, `List` (`O(1)` circular deque), `Set`, `ZSet`, `Stream`, lazy + periodic TTL expiration, sampled LRU eviction (`maxKeys`/`maxMemoryBytes`), iterative ReDoS-proof Glob (`KEYS` capped at `10,000` + cursor `SCAN`), Prometheus metrics (commands, keys, streams, blocked clients, replication offset/lag, TLS handshakes) |
+| 6-Type Store & Eviction | `src/engine/store_*.lin`, `dispatch.lin`, `lock.lin` | `String`, `Hash`, `List` (`O(1)` circular deque), `Set`, `ZSet`, `Stream`, native `Mutex` store locking & `std.sync.RwLock`-backed `StoreLock`, lazy + periodic TTL expiration, sampled LRU eviction (`maxKeys`/`maxMemoryBytes`), iterative ReDoS-proof Glob (`KEYS` capped at `10,000` + cursor `SCAN`), Prometheus metrics |
 | Transactions & `PUB/SUB` | `src/engine/tx_pubsub.lin` | Per-key monotonic versions for atomic `WATCH`/`UNWATCH`/`MULTI`/`EXEC`/`DISCARD`; multi-client `PUBLISH`/`SUBSCRIBE`/`PSUBSCRIBE`/`UNSUBSCRIBE`/`PUNSUBSCRIBE` with `SharedBytes` zero-copy delivery and bounded `smart-socket` backpressure |
-| Persistence (AOF + RDB) | `src/engine/persist.lin` | Crash-safe AOF with automatic torn-tail truncation (`kill -9` safe) + `BGREWRITEAOF` (including Streams); `SAVE`/`BGSAVE` RDB snapshots compressed with `lz4` and protected by dual `storage` `Crc32c` checksums |
-| Unified `smart-socket` Server & CLI | `src/server/smart_redis.lin`, `src/server/server.lin`, `cmd/lin-redis/main.lin` | `smart-socket` `QuickServer[RespCommandBatch]` TCP + TLS 1.3 server (`RespWriteBufferPool`, `RespStaticFrames`, `BackpressurePolicy.CloseSession`, `Monitor()`/`TlsMonitor()`, plus `useSmartSocket: false` compatibility), TLS 1.3 `RunReplicaSyncLoop`, constant-time `AUTH` + per-IP brute-force rate limiting |
+| Persistence (AOF + RDB) | `src/engine/aof.lin`, `rdb.lin` | Crash-safe AOF with `fsync` + atomic `fsync+rename` torn-tail truncation (`kill -9` safe) + `BGREWRITEAOF` (including Streams); `SAVE`/`BGSAVE` RDB snapshots compressed with `lz4`, written via atomic `fsync+rename`, protected by dual `storage` `Crc32c` checksums and strict anti-OOM/trailing-byte fail-closed decoding |
+| Unified `smart-socket` Server & CLI | `src/server/server.lin`, `smart_handler.lin`, `resp_codec.lin`, `cmd/lin-redis/main.lin` | `smart-socket` `QuickServer[RespCommandBatch]` TCP + TLS 1.3 server (`RespWriteBufferPool`, `RespStaticFrames`, `BackpressurePolicy.CloseSession`, vectored zero-copy bulk replies, `Monitor()`/`TlsMonitor()`, plus `useSmartSocket: false` compatibility), TLS 1.3 `RunReplicaSyncLoop`, constant-time `AUTH` + per-IP brute-force rate limiting, native `SIGINT`/`SIGTERM` graceful shutdown |
 
 ## Quick Start
 
@@ -101,22 +101,22 @@ pub fun Main() -> I64 {
 
 ## Benchmarks & External Verification
 
-Measured on `aarch64-macos` (`lin 0.22.0-dev`).
+Measured on `aarch64-macos` (`lin 0.22.0`).
 
-### v0.3.0 Verification Matrix
+### v0.3.7 Verification Matrix
 
-- **Tests (`v0.3.0`)**: `11/11` ×4 (`none` `3.02s` / `size` `4.62s` / `speed` `5.58s` / `--race` `5.30s`); `check --deny-warnings` `0w` across `native --include-tests`, `cmd/lin-redis`, and `x86_64-linux`
-- **v0.3.0 E2E Highlights**: Loopback TLS 1.3 (+mTLS) Primary -> Replica `PSYNC` full RDB + incremental replication & `REPLICAOF NO ONE` failover promotion, `smart-socket` 16-command pipelined `Protocol` + `RespWriteBufferPool` + `SharedBytes`, slow-subscriber & slow-replica `WriteBuffer` backpressure eviction under `--race`
+- **Tests (`v0.3.7`)**: `24/24` ×4 (default `3.88s` / `--opt speed` `4.43s` / `--race` `3.86s` / `--ubsan` `3.69s`); `check --deny-warnings --include-tests` `0w`, `semver-check --rev 0.3.6` `0 breaking`
+- **v0.3.7 Highlights**: Native `Mutex` store locking & `std.sync.RwLock`-backed `StoreLock` (zero `Channel[Bool](1)` pseudo-locks), zero-wrapper `pub import` root facade, atomic `fsync+rename` AOF/RDB persistence with strict anti-OOM & trailing-payload fail-closed decoding, loopback TLS 1.3 (+mTLS) Primary -> Replica `PSYNC` & `REPLICAOF NO ONE` failover, `smart-socket` pipelined `Protocol` + `RespWriteBufferPool` + `SharedBytes` + vectored bulk replies, slow-subscriber & slow-replica backpressure eviction under `--race` & `--ubsan`
 
-### Microbenchmarks (`lin bench --samples 3 --time 150ms`)
+### Microbenchmarks (`lin bench --opt speed --time 100ms --samples 3`)
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 | :--- | :---: | :---: | :---: | :---: |
-| `BenchRespParsePipeline16` | **`6.9 us`** | **`122.1 MB/s`** | `754 B` | `31` |
-| `BenchStoreGetSet` | **`812.9 ns`** | — | **`0 B`** | **`0`** |
-| `BenchZsetAddRange2k` | **`1.2 us`** | — | `557 B` | `2` |
-| `BenchHashOps` | **`2.0 us`** | — | **`0 B`** | **`0`** |
-| `BenchRdbSaveLoadLz4` (200 keys) | **`567.1 us`** | `2.3 MB/s` | `122.6 KB` | `439` |
+| `BenchRespParsePipeline16` | **`5.3 us`** | **`159.8 MB/s`** | `785 B` | `33` |
+| `BenchStoreGetSet` | **`382.8 ns`** | — | **`0 B`** | **`0`** |
+| `BenchZsetAddRange2k` | **`1.1 us`** | — | `560 B` | `2` |
+| `BenchHashOps` | **`613.3 ns`** | — | **`0 B`** | **`0`** |
+| `BenchRdbSaveLoadLz4` (200 keys) | **`164.4 us`** | **`7.9 MB/s`** | `117.7 KB` | `431` |
 
 ## License
 

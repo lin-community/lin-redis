@@ -1,29 +1,32 @@
-//! Coroutine-safe `StoreLock` on threaded targets and no-op lock on non-threaded targets.
-//! Merged into a single file so `0.22.0-rc.2`'s `ReduceComplementaryWhenCond` recognizes both
-//! branches as complementary.
-//! WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-155
+//! Coroutine-safe `StoreLock` on threaded targets backed by `std.sync.RwLock`,
+//! and no-op lock on non-threaded targets.
+
+@When(BuildTarget.HAS_THREADS)
+import std.sync
 
 @When(BuildTarget.HAS_THREADS)
 pub struct StoreLock {
-	internal ch: Channel[Bool]
+	internal rw: sync.RwLock[Bool]
+	internal guard: ^?sync.RwWriteGuard[Bool]
 }
 
 @When(BuildTarget.HAS_THREADS)
 def StoreLock {
 	pub fun New() -> StoreLock {
-		let ch: Channel[Bool] = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		StoreLock{ ch: ch }
+		StoreLock{ rw: sync.RwLock[Bool].New(false); guard: box .None }
 	}
 
 	pub fun Lock(self) {
-		let ch = self.ch
-		_ = <-ch
+		let g = self.rw.Write()
+		*self.guard = .Some(g)
 	}
 
 	pub fun Unlock(self) {
-		let ch = self.ch
-		_ = ch.TrySend(true)
+		if let .Some(g0) = *self.guard {
+			var g = g0
+			*self.guard = .None
+			g.Unlock()
+		}
 	}
 }
 

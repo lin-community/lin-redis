@@ -94,7 +94,7 @@ internal fun FindCrlf(buf: Slice[U8], start: I64) -> I64 {
 	}
 	var i = start
 	fixed (buf) {
-		// SAFETY: `buf` is pinned; `n - i >= 17` guarantees both `p + i` and `p + i + 1` have 16 readable bytes.
+		// SAFETY: `buf` is pinned; `n - i >= 17` guarantees 16 readable bytes at `p + i` and `p + i + 1`, and scalar tail `n - i >= 2` guarantees `p[i]` and `p[i + 1]` are in bounds.
 		unsafe {
 			let p = buf.AsPtr()
 			if n - i >= 17 {
@@ -128,7 +128,7 @@ internal fun FindLfBounded(buf: Slice[U8], start: I64, limit: I64) -> I64 {
 	}
 	var i = start
 	fixed (buf) {
-		// SAFETY: `buf` is pinned; `end <= buf.Len()` and `end - i >= 16` guarantees 16 readable bytes at `p + i`.
+		// SAFETY: `buf` is pinned; `end <= buf.Len()` and `end - i >= 16` guarantees 16 readable bytes at `p + i`, and scalar tail `i < end` guarantees `p[i]` is in bounds.
 		unsafe {
 			let p = buf.AsPtr()
 			if end - i >= 16 {

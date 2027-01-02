@@ -1,6 +1,6 @@
 [package]
 name = "lin-redis"
-version = "0.3.6"
+version = "0.3.7"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server (v0.3) powered by smart-socket (Protocol, SharedBytes, pooled write batching, slow-client backpressure), TLS 1.3/mTLS listener & inter-node replication links, SkipList ZSet, Streams, BLPOP/BRPOP, Master-Replica PSYNC & REPLICAOF NO ONE failover, TTL/LRU eviction, WATCH/MULTI/EXEC, PUB/SUB, AOF, LZ4+CRC32C RDB, constant-time AUTH, Prometheus metrics, and OpenTelemetry tracing."

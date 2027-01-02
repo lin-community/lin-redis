@@ -14,6 +14,56 @@ pub struct AofManager {
 	internal lock: StoreLock
 }
 
+/// Writes `data` to `tmpPath`, calls `fsync`, closes the handle, and atomically renames
+/// `tmpPath` onto `path`. Cleans up `tmpPath` on any I/O failure.
+internal fun WriteFileAtomicSync(
+	path: String,
+	tmpPath: String,
+	data: Slice[U8],
+	opLabel: String,
+) -> Unit ! protocol.RedisErr {
+	let cfg = fs.OpenConfig{
+		read: false
+		write: true
+		append: false
+		create: true
+		truncate: true
+	}
+	var f = match fs.File.OpenWith(tmpPath, cfg) {
+		.Ok(fh) => fh
+		.Err(e) => return .Err(protocol.RedisErr.New("ERR", opLabel + " open temp failed: " + e.ToString()))
+	}
+	var pos: I64 = 0
+	for pos < data.Len() {
+		match f.Write(data[pos..data.Len()]) {
+			.Ok(w) => {
+				if w <= 0 {
+					f.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(protocol.RedisErr.New("ERR", opLabel + " short write"))
+				}
+				pos += w
+			}
+			.Err(e) => {
+				f.Close()
+				_ = fs.Remove(tmpPath)
+				return .Err(protocol.RedisErr.New("ERR", opLabel + " write failed: " + e.ToString()))
+			}
+		}
+	}
+	if let .Err(e) = f.Sync() {
+		f.Close()
+		_ = fs.Remove(tmpPath)
+		return .Err(protocol.RedisErr.New("ERR", opLabel + " fsync failed: " + e.ToString()))
+	}
+	f.Close()
+	if let .Err(e) = fs.Rename(tmpPath, path) {
+		_ = fs.Remove(tmpPath)
+		return .Err(protocol.RedisErr.New("ERR", opLabel + " rename failed: " + e.ToString()))
+	}
+	.Ok({})
+}
+
 pub fun AppendBytesToFile(path: String, data: Slice[U8]) {
 	if data.Len() == 0 {
 		return
@@ -40,6 +90,7 @@ pub fun AppendBytesToFile(path: String, data: Slice[U8]) {
 				.Err(_) => break
 			}
 		}
+		_ = f.Sync()
 	}
 }
 
@@ -121,11 +172,7 @@ def AofManager {
 			if validEnd > 0 {
 				clean.AppendSlice(sl[0..validEnd])
 			}
-			let tmpPath = path + ".truncate.tmp"
-			match fs.WriteBytes(tmpPath, clean.AsSlice()) {
-				.Ok(_) => _ = fs.Rename(tmpPath, path)
-				.Err(_) => _ = fs.WriteBytes(path, clean.AsSlice())
-			}
+			try WriteFileAtomicSync(path, path + ".truncate.tmp", clean.AsSlice(), "AOF truncate")
 		}
 		.Ok(.(replayed, truncated))
 	}
@@ -221,14 +268,8 @@ def AofManager {
 		}
 		self.lock.Lock()
 		defer self.lock.Unlock()
-		let tmp = (*self.inner).path + ".tmp"
-		match fs.WriteBytes(tmp, buf.AsSlice()) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(protocol.RedisErr.New("ERR", "AOF rewrite failed: " + e.ToString()))
-		}
-		match fs.Rename(tmp, (*self.inner).path) {
-			.Ok(_) => .Ok(items.Len())
-			.Err(e) => .Err(protocol.RedisErr.New("ERR", "AOF rewrite rename failed: " + e.ToString()))
-		}
+		let dst = (*self.inner).path
+		try WriteFileAtomicSync(dst, dst + ".tmp", buf.AsSlice(), "AOF rewrite")
+		.Ok(items.Len())
 	}
 }

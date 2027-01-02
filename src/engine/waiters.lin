@@ -7,6 +7,8 @@
 
 import core.atomic
 
+const WAITER_NOTIFY_CAP: I64 = 2
+
 struct KeyWaiter {
 	id: I64
 	notify: Channel[Bool]
@@ -53,7 +55,7 @@ def WaiterHub {
 		let st = self.inner
 		let id = (*st).nextId
 		(*st).nextId += 1
-		let ch: Channel[Bool] = Channel[Bool].New(1)
+		let ch: Channel[Bool] = Channel[Bool].New(WAITER_NOTIFY_CAP)
 		let w = KeyWaiter{ id: id; notify: ch }
 		var i: I64 = 0
 		for i < keys.Len() {
@@ -121,7 +123,7 @@ def WaiterHub {
 		let st = self.inner
 		let id = (*st).nextId
 		(*st).nextId += 1
-		let ch: Channel[Bool] = Channel[Bool].New(1)
+		let ch: Channel[Bool] = Channel[Bool].New(WAITER_NOTIFY_CAP)
 		let w = KeyWaiter{ id: id; notify: ch }
 		var i: I64 = 0
 		for i < keys.Len() {

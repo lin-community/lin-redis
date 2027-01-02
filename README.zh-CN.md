@@ -2,10 +2,10 @@
 
 # lin-redis
 
-**纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能 Redis 兼容服务端（`v0.3.0`）：基于 `smart-socket` 统一 RESP2/RESP3 TCP/TLS 1.3 长连接引擎（`Protocol`、`SharedBytes`、池化写批处理与慢客户端输出缓冲背压保护）、原生 TLS 1.3（含可选 mTLS）监听与节点间加密复制链路（`tls 0.5.0`）、完整 Streams（`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`）、阻塞队列弹出（`BLPOP`/`BRPOP`）、主从 `PSYNC` 全量 RDB + 增量同步与 `READONLY`/`REPLICAOF NO ONE` 故障切换、六大核心数据结构、TTL/LRU、`WATCH`/`MULTI`/`EXEC`、`PUB/SUB`、防崩溃 AOF + `lz4`/`Crc32c` RDB、常数时间 `AUTH`、Prometheus 指标与 OpenTelemetry 链路追踪。**
+**纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能 Redis 兼容服务端（`v0.3.7`）：基于 `smart-socket` 统一 RESP2/RESP3 TCP/TLS 1.3 长连接引擎（`Protocol`、`SharedBytes`、池化写批处理与慢客户端输出缓冲背压保护）、原生 TLS 1.3（含可选 mTLS）监听与节点间加密复制链路（`tls 0.5.4`）、完整 Streams（`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`）、阻塞队列弹出（`BLPOP`/`BRPOP`）、主从 `PSYNC` 全量 RDB + 增量同步与 `READONLY`/`REPLICAOF NO ONE` 故障切换、六大核心数据结构、TTL/LRU、`WATCH`/`MULTI`/`EXEC`、`PUB/SUB`、防崩溃 `fsync+rename` AOF + `lz4`/`Crc32c` RDB、常数时间 `AUTH`、Prometheus 指标与 OpenTelemetry 链路追踪。**
 
-- **100% 纯安全 Lin**：零 `unsafe`、零 FFI（`std.ffi` / `@Extern` / `@Link`），仅依赖纯 Lin 社区包（`lz4`、`storage`、`prometheus`、`tls`、`otel`、`smart-socket`）。
-- **可内嵌库 + 极致小单二进制**：可直接内嵌 `lin_redis.RedisStore` / `RedisServer`，也可运行独立 v0.3.0 单二进制。
+- **100% 纯 Lin（零 FFI）**：零 FFI（`std.ffi` / `core.ffi` / `@Extern` / `@Link`），仅依赖纯 Lin 社区包（`lz4`、`storage`、`prometheus`、`tls`、`otel`、`smart-socket`）；`src/protocol/resp.lin` 内含 `2` 处附带 `// SAFETY:` 审计注释的 `core.simd.U8x16` `unsafe` CRLF/LF 扫描块，并通过 `--ubsan` 验证。
+- **可内嵌库 + 极致小单二进制**：可直接内嵌 `lin_redis.RedisStore` / `RedisServer`，也可运行独立 v0.3.7 单二进制。
 
 ## 安装
 
@@ -13,35 +13,35 @@
 
 ```toml
 [dependencies]
-lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.0" }
+lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.7" }
 ```
 
 ## 架构与分层目录结构（`src/` 无环 DAG）
 
 ```text
 lin-redis/
-├── cmd/lin-redis/main.lin       # 独立 CLI 二进制入口
+├── cmd/lin-redis/main.lin          # 独立 CLI 二进制入口
 └── src/
-    ├── lin_redis.lin            # 根门面，导出公共 API
-    ├── protocol/resp.lin        # RESP2/RESP3 流式管线编解码
-    ├── engine/                  # store, zset, stream, waiters, tx_pubsub, persist
-    ├── replication/replication.lin # 主从 PSYNC + 1 MiB 积压缓冲 + SharedBytes 扇出
+    ├── lin_redis.lin               # 根门面（`pub import` 零包装规范导出）
+    ├── protocol/                   # resp.lin（SIMD CRLF/LF）、parser.lin、encoder.lin
+    ├── engine/                     # store_*.lin、dispatch.lin、lock.lin、zset*.lin、stream.lin、waiters.lin、tx_pubsub.lin、aof.lin、rdb.lin
+    ├── replication/                # replication.lin、backlog.lin（主从 PSYNC + 1 MiB 积压缓冲 + SharedBytes 扇出）
     ├── transport/tls_transport.lin # 原生 TLS 1.3（+mTLS）监听/复制配置与 CustomTransport
-    └── server/                  # server.lin, smart_redis.lin（smart-socket RESP2/RESP3 适配）
+    └── server/                     # server.lin、smart_handler.lin、resp_codec.lin、session_dispatch.lin、vectored.lin、signal_shutdown.lin
 ```
 
 | 模块 | 文件 | 核心能力 |
 | :--- | :--- | :--- |
-| RESP2/RESP3 管线编解码 | `src/protocol/resp.lin` | 零多余分配 `ParseCommandFrameInto`（多块 + Inline + 高频动词驻留）、完整递归 RESP2/RESP3 编解码，强制防 OOM 硬上限（`16 MiB` Bulk、`65,536` 数组、`16` 层嵌套、`32 MiB` 管线缓冲） |
-| 跳表有序集合 (`ZSet`) | `src/engine/zset.lin` | `O(log N)` 索引跳表（最大 32 层、秩跨度、双向底层链表）+ `O(1)` 分数哈希表，完整支持 `ZADD`/`ZREM`/`ZSCORE`/`ZRANK`/`ZRANGE`/`ZRANGEBYSCORE`/`ZINCRBY`/`ZCARD`/`ZCOUNT`/`ZPOPMIN`/`ZPOPMAX` |
-| Redis Streams | `src/engine/stream.lin` | 严格单调 Unix 毫秒时间戳 `<ms>-<seq>` 自动生成（`*`，`>= 1_700_000_000_000` 含回拨保护）与显式 ID 校验、`XADD`（`MAXLEN`）、`XLEN`、`XRANGE`、`XREVRANGE`、`XDEL`、`XTRIM MAXLEN`、`XREAD [COUNT n] [BLOCK ms] STREAMS ...`，完整接入 RDB（`RDB_TAG_STREAM`）与 AOF 重写持久化 |
+| RESP2/RESP3 管线编解码 | `src/protocol/resp.lin`, `parser.lin`, `encoder.lin` | 零多余分配 `ParseCommandFrameInto`（多块 + Inline + 高频动词驻留 + `core.simd.U8x16` CRLF/LF 扫描）、完整递归 RESP2/RESP3 编解码，强制防 OOM 硬上限（`16 MiB` Bulk、`65,536` 数组、`16` 层嵌套、`32 MiB` 管线缓冲） |
+| 跳表有序集合 (`ZSet`) | `src/engine/zset.lin`, `zset_query.lin` | `O(log N)` 索引跳表（最大 32 层、秩跨度、双向底层链表）+ `O(1)` 分数哈希表，完整支持 `ZADD`/`ZREM`/`ZSCORE`/`ZRANK`/`ZRANGE`/`ZRANGEBYSCORE`/`ZINCRBY`/`ZCARD`/`ZCOUNT`/`ZPOPMIN`/`ZPOPMAX` |
+| Redis Streams | `src/engine/stream.lin`, `store_stream.lin` | 严格单调 Unix 毫秒时间戳 `<ms>-<seq>` 自动生成（`*`，`>= 1_700_000_000_000` 含回拨保护）与显式 ID 校验、`XADD`（`MAXLEN`）、`XLEN`、`XRANGE`、`XREVRANGE`、`XDEL`、`XTRIM MAXLEN`、`XREAD [COUNT n] [BLOCK ms] STREAMS ...`，完整接入 RDB（`RDB_TAG_STREAM`）与 AOF 重写持久化 |
 | 阻塞队列唤醒中心 | `src/engine/waiters.lin` | `--race` 无竞态 FIFO 等待者注册表，基于 `Channel.RecvTimeoutMs` 实现 `BLPOP`/`BRPOP` 与 `XREAD BLOCK`（`LPUSH`/`RPUSH`/`XADD` 即时唤醒、多键优先级、精确超时、零多余定时器协程） |
-| 主从 `PSYNC` 复制 | `src/replication/replication.lin` | 40 位十六进制 CSPRNG 复制 ID、原子单调复制偏移与故障切换纪元、O(1) 1 MiB 环形积压缓冲（支持 `+CONTINUE` 增量续传与 `+FULLRESYNC` LZ4 RDB 全量同步 + `SharedBytes` 零拷贝实时增量扇出）、慢从节点背压断开保护、`REPLCONF ACK` 心跳、`ROLE`、`INFO replication`、从节点默认 `READONLY` 与 `REPLICAOF NO ONE` 提升主节点 |
+| 主从 `PSYNC` 复制 | `src/replication/replication.lin`, `backlog.lin` | 40 位十六进制 CSPRNG 复制 ID、原子单调复制偏移与故障切换纪元、O(1) 1 MiB 环形积压缓冲（支持 `+CONTINUE` 增量续传与 `+FULLRESYNC` LZ4 RDB 全量同步 + `SharedBytes` 零拷贝实时增量扇出）、慢从节点背压断开保护、`REPLCONF ACK` 心跳、`ROLE`、`INFO replication`、从节点默认 `READONLY` 与 `REPLICAOF NO ONE` 提升主节点 |
 | 原生 TLS 1.3 与 OTel | `src/transport/tls_transport.lin` | Fail-closed `RedisTlsConfig` 与节点间复制 `RedisReplTlsConfig`（证书/私钥及 `requireClientAuth => clientRootCaPem`）、`BuildTlsCustomTransport` 单所有者 `smart-socket` TLS 1.3 适配、统一 `RedisConn`（`Plain | Tls`）与零开销可选 OpenTelemetry（`otel`）链路追踪钩子 |
-| 六大数据结构与淘汰 | `src/engine/store.lin` | `String`、`Hash`、`List`（`O(1)` 环形双端队列）、`Set`、`ZSet`、`Stream`，惰性+后台 TTL 过期、采样 LRU 淘汰、非递归防 ReDoS Glob、Prometheus 指标（命令数、键数、Stream 条数、阻塞客户端数、复制偏移/延迟、TLS 握手） |
+| 六大数据结构与淘汰 | `src/engine/store_*.lin`, `dispatch.lin`, `lock.lin` | `String`、`Hash`、`List`（`O(1)` 环形双端队列）、`Set`、`ZSet`、`Stream`，原生 `Mutex` 锁与基于 `std.sync.RwLock` 的 `StoreLock`，惰性+后台 TTL 过期、采样 LRU 淘汰、非递归防 ReDoS Glob、Prometheus 指标 |
 | 乐观事务与实时 `PUB/SUB` | `src/engine/tx_pubsub.lin` | 每键单调版本号驱动原子 `WATCH`/`MULTI`/`EXEC`/`DISCARD`；多客户端 `PUBLISH`/`SUBSCRIBE`/`PSUBSCRIBE`，结合 `SharedBytes` 与 `smart-socket` 有界背压防慢消费者 OOM |
-| 持久化（AOF + RDB） | `src/engine/persist.lin` | 防崩溃 AOF（自动截断 `kill -9` 半条撕裂尾）+ `BGREWRITEAOF`（含 Stream）；`SAVE`/`BGSAVE` `lz4` 压缩 + 双重 `Crc32c` 校验 |
-| `smart-socket` 统一服务端与 CLI | `src/server/smart_redis.lin`, `src/server/server.lin`, `cmd/lin-redis/main.lin` | `smart-socket` `QuickServer[RespCommandBatch]` TCP + TLS 1.3 服务端（`RespWriteBufferPool`、`RespStaticFrames`、`BackpressurePolicy.CloseSession`、`Monitor()`/`TlsMonitor()` 及 `useSmartSocket: false` 兼容模式）、支持 TLS 1.3 的 `RunReplicaSyncLoop`、常数时间 `AUTH` 与单 IP 爆破限速 |
+| 持久化（AOF + RDB） | `src/engine/aof.lin`, `rdb.lin` | 防崩溃 AOF（`fsync` 落盘 + 原子 `fsync+rename` 截断 `kill -9` 半条撕裂尾）+ `BGREWRITEAOF`（含 Stream）；`SAVE`/`BGSAVE` `lz4` 压缩 + 原子 `fsync+rename` 落盘 + 双重 `Crc32c` 校验 + 严格防 OOM 与尾随字节 fail-closed 解码 |
+| `smart-socket` 统一服务端与 CLI | `src/server/server.lin`, `smart_handler.lin`, `resp_codec.lin`, `cmd/lin-redis/main.lin` | `smart-socket` `QuickServer[RespCommandBatch]` TCP + TLS 1.3 服务端（`RespWriteBufferPool`、`RespStaticFrames`、`BackpressurePolicy.CloseSession`、零拷贝向量化 Bulk 写、`Monitor()`/`TlsMonitor()` 及 `useSmartSocket: false` 兼容模式）、支持 TLS 1.3 的 `RunReplicaSyncLoop`、常数时间 `AUTH` 与单 IP 爆破限速、原生 `SIGINT`/`SIGTERM` 优雅退出 |
 
 ## 快速开始
 
@@ -101,22 +101,22 @@ pub fun Main() -> I64 {
 
 ## 基准测试与验证矩阵
 
-实测环境：`aarch64-macos` · `lin 0.22.0-dev`。
+实测环境：`aarch64-macos` · `lin 0.22.0`。
 
-### v0.3.0 验证结果
+### v0.3.7 验证结果
 
-- **测试矩阵（`v0.3.0`）**：`11/11` ×4（`none` `3.02s` / `size` `4.62s` / `speed` `5.58s` / `--race` `5.30s`）；`native --include-tests`、`cmd/lin-redis` 与 `x86_64-linux` 均 `0w`
-- **v0.3.0 端到端验证**：本地回环 TLS 1.3（+mTLS）主从 `PSYNC` 全量 RDB + 增量同步与 `REPLICAOF NO ONE` 故障切换、`smart-socket` 16 指令管线 `Protocol` + `RespWriteBufferPool` + `SharedBytes`、以及慢订阅者/慢从节点有界 `WriteBuffer` 背压断开保护（`--race` 全绿）
+- **测试矩阵（`v0.3.7`）**：`24/24` ×4（默认 `3.88s` / `--opt speed` `4.43s` / `--race` `3.86s` / `--ubsan` `3.69s`）；`check --deny-warnings --include-tests` `0w`，`semver-check --rev 0.3.6` `0 breaking`
+- **v0.3.7 核心升级**：原生 `Mutex` 存储锁与 `std.sync.RwLock` `StoreLock`（零 `Channel[Bool](1)` 伪锁）、`pub import` 零包装根门面、原子 `fsync+rename` AOF/RDB 持久化与严格防 OOM/尾随字节 fail-closed 解码、本地回环 TLS 1.3（+mTLS）主从 `PSYNC` 与 `REPLICAOF NO ONE` 故障切换、`smart-socket` 管线 `Protocol` + `RespWriteBufferPool` + `SharedBytes` + 向量化 Bulk 回复、以及慢订阅者/慢从节点有界 `WriteBuffer` 背压断开保护（`--race` / `--ubsan` 全绿）
 
-### 微基准测试（`lin bench --samples 3 --time 150ms`）
+### 微基准测试（`lin bench --opt speed --time 100ms --samples 3`）
 
 | 基准项 | 中位耗时 | 吞吐 | 单次内存 | 分配次数 |
 | :--- | :---: | :---: | :---: | :---: |
-| `BenchRespParsePipeline16` | **`6.9 us`** | **`122.1 MB/s`** | `754 B` | `31` |
-| `BenchStoreGetSet` | **`812.9 ns`** | — | **`0 B`** | **`0`** |
-| `BenchZsetAddRange2k` | **`1.2 us`** | — | `557 B` | `2` |
-| `BenchHashOps` | **`2.0 us`** | — | **`0 B`** | **`0`** |
-| `BenchRdbSaveLoadLz4`（200 键） | **`567.1 us`** | `2.3 MB/s` | `122.6 KB` | `439` |
+| `BenchRespParsePipeline16` | **`5.3 us`** | **`159.8 MB/s`** | `785 B` | `33` |
+| `BenchStoreGetSet` | **`382.8 ns`** | — | **`0 B`** | **`0`** |
+| `BenchZsetAddRange2k` | **`1.1 us`** | — | `560 B` | `2` |
+| `BenchHashOps` | **`613.3 ns`** | — | **`0 B`** | **`0`** |
+| `BenchRdbSaveLoadLz4`（200 键） | **`164.4 us`** | **`7.9 MB/s`** | `117.7 KB` | `431` |
 
 ## 许可证
 
