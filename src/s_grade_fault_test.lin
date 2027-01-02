@@ -1,0 +1,383 @@
+//! Focused S-grade golden, negative, and fault-recovery test suite for `lin-redis`:
+//! truncated/corrupt RESP frames, corrupt AOF tail + dual-CRC RDB recovery across all 6 types,
+//! abrupt TCP client disconnects mid-pipeline and mid-MULTI without state corruption,
+//! and strict command/arity/WRONGTYPE boundary validation.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import lin_redis.transport
+import storage
+import std.fs
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@Test
+pub fun TestSGradeRespTruncatedAndCorruptFrames(t: ^testing.Test) {
+	// 1. Golden RESP2/RESP3 roundtrip including binary-safe bulk (`\r\n` + `\0`) and empty bulk.
+	let binPayload = "head\r\nmid\0tail"
+	let cmdBuf = List[U8].WithCapacity(128)
+	EncodeCommandInto(cmdBuf, ["SET", "bin:key", binPayload])
+	EncodeCommandInto(cmdBuf, ["SET", "empty:key", ""])
+	let fullSlice = cmdBuf.AsSlice()
+
+	let firstFrameLen = match t.AssertOk(ParseCommandFrame(fullSlice, 0)) {
+		.Some(pr) => {
+			t.Equal(pr.0.Len(), 3)
+			t.Equal(pr.0[0], "SET")
+			t.Equal(pr.0[1], "bin:key")
+			t.Equal(pr.0[2], binPayload)
+			pr.1
+		}
+		.None => {
+			t.Fail("expected complete first command frame")
+			return
+		}
+	}
+
+	// Byte-by-byte truncation of first frame must always return Ok(None), never panic or corrupt.
+	let scratch = List[String].WithCapacity(4)
+	var cut: I64 = 0
+	for cut < firstFrameLen {
+		match t.AssertOk(ParseCommandFrameInto(fullSlice[0..cut], 0, scratch)) {
+			.None => {}
+			.Some(_) => t.Fail("truncated frame at cut=" + cut.ToString() + " must return Ok(None)")
+		}
+		cut += 1
+	}
+
+	// Parse both back-to-back frames cleanly reusing scratch buffer.
+	let c1 = t.AssertSome(t.AssertOk(ParseCommandFrameInto(fullSlice, 0, scratch)))
+	t.Equal(c1, firstFrameLen)
+	t.Equal(scratch[2], binPayload)
+	let c2 = t.AssertSome(t.AssertOk(ParseCommandFrameInto(fullSlice, c1, scratch)))
+	t.Equal(c1 + c2, fullSlice.Len())
+	t.Equal(scratch[1], "empty:key")
+	t.Equal(scratch[2], "")
+
+	// 2. Corrupt/malformed RESP frames must fail closed with Err(...).
+	let badCommands: List[String] = [
+		"*abc\r\n", "*-2\r\n", "*1\r\n$xyz\r\n", "*1\r\n$-1\r\n", "*1\r\n+PING\r\n",
+		"*1\r\n$4\r\nPINGXX", "SET \"unterminated\r\n", "SET 'unterminated\r\n",
+	]
+	for bad in badCommands {
+		t.Assert(ParseCommandFrameInto(bad.Bytes(), 0, scratch).IsErr(), "corrupt command must error: " + bad)
+	}
+	// Scratch buffer must recover cleanly on the very next valid frame after errors.
+	let rec = t.AssertSome(t.AssertOk(ParseCommandFrameInto("*1\r\n$4\r\nPING\r\n".Bytes(), 0, scratch)))
+	t.Equal(rec, 14)
+	t.Equal(scratch.Len(), 1)
+	t.Equal(scratch[0], "PING")
+
+	let badValues: List[String] = [
+		"!unknown\r\n", ":notanint\r\n", "#maybe\r\n", ",notfloat\r\n", "_extra\r\n", "$3\r\nabcXX",
+		"*-2\r\n", "%-1\r\n", "%40000\r\n",
+	]
+	for bv in badValues {
+		t.Assert(ParseRespValue(bv.Bytes(), 0, 0).IsErr(), "corrupt RESP value must error: " + bv)
+	}
+}
+
+@Test
+pub fun TestSGradeAofCorruptTailAndRdbChecksumRecovery(t: ^testing.Test) {
+	let now: I64 = 1_760_000_000_000
+	let dir = t.TempDir()
+	let aofPath = dir + "/s_grade.aof"
+	let rdbPath = dir + "/s_grade.linrdb"
+
+	let src = RedisStore.New(StoreConfig.Default())
+	let cmds: List[List[String]] = [
+		["SET", "s:str", "alpha", "PX", "60000"],
+		["HSET", "s:hash", "f1", "v1", "f2", "v2"],
+		["RPUSH", "s:list", "one", "two", "three"],
+		["SADD", "s:set", "m1", "m2"],
+		["ZADD", "s:zset", "1.5", "a", "9.25", "b"],
+		["XADD", "s:stream", "100-1", "ev", "boot"],
+	]
+	let aof = AofManager.New(aofPath, true)
+	for cmd in cmds {
+		_ = src.Execute(cmd, now)
+		aof.AppendCommand(cmd)
+	}
+
+	// Inject corrupt binary + truncated multibulk tail into AOF and recover cleanly.
+	let goodBytes = t.AssertOk(fs.ReadBytes(aofPath))
+	let corruptTail = List[U8].WithCapacity(64)
+	corruptTail.AppendSlice("*3\r\n$3\r\nSET\r\n$6\r\npoison\r\n$99\r\nhalf".Bytes())
+	corruptTail.Push(0xFFu8)
+	corruptTail.Push(0x00u8)
+	let torn = List[U8].WithCapacity(goodBytes.Len() + corruptTail.Len())
+	torn.AppendSlice(goodBytes.AsSlice())
+	torn.AppendSlice(corruptTail.AsSlice())
+	_ = t.AssertOk(fs.WriteBytes(aofPath, torn.AsSlice()))
+
+	let aofRec = RedisStore.New(StoreConfig.Default())
+	let rep = t.AssertOk(aof.ReplayAndTruncate(aofRec, now))
+	t.Equal(rep.0, 6, "exact 6 committed commands replayed")
+	t.Equal(rep.1, corruptTail.Len(), "exact corrupt tail bytes truncated")
+	t.Equal(t.AssertOk(fs.ReadBytes(aofPath)).Len(), goodBytes.Len(), "truncated AOF matches clean prefix")
+
+	// Appending a new command after truncation must replay cleanly on next restart.
+	aof.AppendCommand(["SET", "s:after", "recovered"])
+	let aofRec2 = RedisStore.New(StoreConfig.Default())
+	let rep2 = t.AssertOk(aof.ReplayAndTruncate(aofRec2, now))
+	t.Equal(rep2.0, 7)
+	t.Equal(rep2.1, 0)
+	match aofRec2.Execute(["GET", "s:after"], now).0 {
+		.Bulk(v) => t.Equal(v, "recovered")
+		_ => t.Fail("post-truncation AOF command missing")
+	}
+	match aofRec2.Execute(["GET", "poison"], now).0 {
+		.Null => {}
+		_ => t.Fail("corrupt AOF tail key must not exist")
+	}
+
+	// RDB dual-CRC layer verification: tamper rawCrc while re-computing valid outer fileCrc!
+	_ = t.AssertOk(SaveRdbFile(src, rdbPath, now))
+	let rdbBytes = t.AssertOk(fs.ReadBytes(rdbPath))
+	let badRawCrc = List[U8].WithCapacity(rdbBytes.Len())
+	badRawCrc.AppendSlice(rdbBytes.AsSlice())
+	badRawCrc[16] = badRawCrc[16] ^ 0x80u8 // flip 1 bit in storedRawCrc (bytes 16..20)
+	var fcrc = storage.Crc32cUpdate(0xFFFFFFFFu32, badRawCrc.AsSlice()[0..20])
+	if badRawCrc.Len() > 24 {
+		fcrc = storage.Crc32cUpdate(fcrc, badRawCrc.AsSlice()[24..badRawCrc.Len()])
+	}
+	let resigned = fcrc ^ 0xFFFFFFFFu32
+	badRawCrc[20] = (resigned & 0xFFu32) as U8
+	badRawCrc[21] = ((resigned >> 8u32) & 0xFFu32) as U8
+	badRawCrc[22] = ((resigned >> 16u32) & 0xFFu32) as U8
+	badRawCrc[23] = ((resigned >> 24u32) & 0xFFu32) as U8
+
+	let sentinel = RedisStore.New(StoreConfig.Default())
+	_ = sentinel.Execute(["SET", "guard", "untouched"], now)
+	t.Assert(DecodeRdbBytes(sentinel, badRawCrc.AsSlice(), now).IsErr(), "inner rawCrc mismatch must fail closed")
+	match sentinel.Execute(["GET", "guard"], now).0 {
+		.Bulk(v) => t.Equal(v, "untouched")
+		_ => t.Fail("sentinel corrupted by rejected RDB")
+	}
+
+	// Valid RDB restores all 6 types + TTL accurately.
+	let restored = RedisStore.New(StoreConfig.Default())
+	t.Equal(t.AssertOk(LoadRdbFile(restored, rdbPath, now)), 6)
+	match restored.Execute(["PTTL", "s:str"], now).0 {
+		.Int(ms) => t.Equal(ms, 60_000)
+		_ => t.Fail("missing TTL on restored string")
+	}
+	match restored.Execute(["ZSCORE", "s:zset", "b"], now).0 {
+		.Double(f) => t.Equal(f, 9.25)
+		_ => t.Fail("missing zset score after RDB restore")
+	}
+	match restored.Execute(["XLEN", "s:stream"], now).0 {
+		.Int(n) => t.Equal(n, 1)
+		_ => t.Fail("missing stream after RDB restore")
+	}
+}
+
+@Test
+pub fun TestSGradeAbruptDisconnectMidPipeline(t: ^testing.Test) {
+	let dataDir = t.TempDir()
+	var cfg = ServerConfig.Default()
+	cfg.listenAddr = "127.0.0.1:0"
+	cfg.dataDir = dataDir
+	cfg.enableAof = true
+	cfg.useSmartSocket = true
+	let srv = t.AssertOk(RedisServer.Bind(cfg))
+	srv.StartBackground()
+	defer srv.Shutdown()
+
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + (srv.Port() as I64).ToString()))
+	var seedSock = t.AssertOk(net.TcpStream.Connect(addr))
+	seedSock.SetReadTimeout(time.Duration.FromMillis(3000))
+	_ = t.AssertOk(SendTcpCmdAndRead(var seedSock, ["SET", "sentinel:live", "ok-v1"]))
+	seedSock.Close()
+
+	let done = box atomic.I64.New(0)
+	let healthyErrors = box atomic.I64.New(0)
+	let healthyWorkers: I64 = 4
+	let healthyIters: I64 = 25
+	let faultWorkers: I64 = 4
+	let faultIters: I64 = 12
+
+	// Fault workers: abruptly disconnect mid-pipeline, mid-MULTI, and after bad frames.
+	var fw: I64 = 0
+	for fw < faultWorkers {
+		let wid = fw
+		_ = spawn {
+			defer {
+				_ = (*done).FetchAdd(1)
+			}
+			var it: I64 = 0
+			for it < faultIters {
+				if let .Ok(s0) = net.TcpStream.Connect(addr) {
+					var sock = s0
+					sock.SetWriteTimeout(time.Duration.FromMillis(2000))
+					let buf = List[U8].WithCapacity(256)
+					if it % 3 == 0 {
+						// Valid command followed by half-written truncated bulk frame -> instant close.
+						EncodeCommandInto(buf, ["PING"])
+						buf.AppendSlice("*3\r\n$3\r\nSET\r\n$11\r\nabort:pipe1\r\n$80\r\npartial_payload".Bytes())
+					} else if it % 3 == 1 {
+						// Uncommitted MULTI transaction -> instant close without EXEC.
+						EncodeCommandInto(buf, ["MULTI"])
+						EncodeCommandInto(buf, ["SET", "abort:tx:" + wid.ToString(), "never"])
+						EncodeCommandInto(buf, ["INCR", "healthy:cnt"])
+					} else {
+						// Malformed protocol frame -> instant close.
+						buf.AppendSlice("*2\r\n$3\r\nSET\r\n+CORRUPT\r\n".Bytes())
+					}
+					_ = transport.WriteAllRedis(var sock, buf.AsSlice())
+					sock.Close()
+				}
+				it += 1
+			}
+		}
+		fw += 1
+	}
+
+	// Healthy concurrent workers exercising engine while fault clients churn connections.
+	var hw: I64 = 0
+	for hw < healthyWorkers {
+		let wid = hw
+		_ = spawn {
+			defer {
+				_ = (*done).FetchAdd(1)
+			}
+			var sock = match net.TcpStream.Connect(addr) {
+				.Ok(s) => s
+				.Err(_) => {
+					_ = (*healthyErrors).FetchAdd(1)
+					return
+				}
+			}
+			defer sock.Close()
+			sock.SetReadTimeout(time.Duration.FromMillis(5000))
+			sock.SetWriteTimeout(time.Duration.FromMillis(5000))
+			var it: I64 = 0
+			for it < healthyIters {
+				let k = "ok:" + wid.ToString() + ":" + it.ToString()
+				match SendTcpCmdAndRead(var sock, ["SET", k, "v"]) {
+					.Ok(.SimpleString(s)) => if s != "OK" {
+						_ = (*healthyErrors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*healthyErrors).FetchAdd(1)
+						return
+					}
+				}
+				match SendTcpCmdAndRead(var sock, ["INCR", "healthy:cnt"]) {
+					.Ok(.Int(n)) => if n <= 0 {
+						_ = (*healthyErrors).FetchAdd(1)
+						return
+					}
+					_ => {
+						_ = (*healthyErrors).FetchAdd(1)
+						return
+					}
+				}
+				it += 1
+			}
+		}
+		hw += 1
+	}
+
+	let deadline = NowMillis() + 25_000
+	for (*done).Load() < faultWorkers + healthyWorkers && NowMillis() < deadline {
+		time.SleepMillis(10)
+	}
+	t.Equal((*done).Load(), faultWorkers + healthyWorkers, "all fault + healthy workers finished")
+	t.Equal((*healthyErrors).Load(), 0, "zero errors on healthy clients during fault churn")
+
+	var check = t.AssertOk(net.TcpStream.Connect(addr))
+	defer check.Close()
+	check.SetReadTimeout(time.Duration.FromMillis(3000))
+	match t.AssertOk(SendTcpCmdAndRead(var check, ["GET", "sentinel:live"])) {
+		.Bulk(v) => t.Equal(v, "ok-v1")
+		_ => t.Fail("sentinel corrupted after abrupt disconnects")
+	}
+	match t.AssertOk(SendTcpCmdAndRead(var check, ["GET", "healthy:cnt"])) {
+		.Bulk(v) => t.Equal(v, (healthyWorkers * healthyIters).ToString())
+		_ => t.Fail("healthy:cnt mismatch after abrupt disconnects")
+	}
+	match t.AssertOk(SendTcpCmdAndRead(var check, ["GET", "abort:pipe1"])) {
+		.Null => {}
+		_ => t.Fail("truncated pipeline write must never commit")
+	}
+	match t.AssertOk(SendTcpCmdAndRead(var check, ["GET", "abort:tx:0"])) {
+		.Null => {}
+		_ => t.Fail("aborted MULTI transaction must never commit")
+	}
+}
+
+@Test
+pub fun TestSGradeCommandArityAndTypeBoundaries(t: ^testing.Test) {
+	let now: I64 = 1_760_000_000_000
+	let st = RedisStore.New(StoreConfig.Default())
+
+	// 1. Empty, unknown, and wrong-arity commands return -ERR and never mutate.
+	let errCmds: List[List[String]] = [
+		[],
+		["NO_SUCH_COMMAND", "k"],
+		["GET"],
+		["GET", "a", "b"],
+		["SET", "onlykey"],
+		["MGET"],
+		["MSET", "k1", "v1", "k2"],
+		["SETEX", "k", "0", "v"],
+		["SETEX", "k", "-5", "v"],
+		["HSET", "h", "onlyfield"],
+		["HGET", "h"],
+		["LPUSH", "l"],
+		["SADD", "s"],
+		["ZADD", "z", "notfloat", "m1"],
+		["ZADD", "z", "1.0"],
+		["XADD", "x", "*", "oddField"],
+		["XADD", "x", "0-0", "k", "v"],
+		["XREAD", "COUNT", "1", "k1", "0-0"],
+	]
+	for cmd in errCmds {
+		let res = st.Execute(cmd, now)
+		t.Assert(!res.1, "invalid command must report mutated=false")
+		match res.0 {
+			.Error(_) => {}
+			_ => t.Fail("expected Error for invalid/arity command")
+		}
+	}
+
+	// 2. Seed all 6 types + verify cross-type WRONGTYPE isolation.
+	_ = st.Execute(["sEt", "t:str", "not-an-int"], now)
+	_ = st.Execute(["HSET", "t:hash", "f", "v"], now)
+	_ = st.Execute(["RPUSH", "t:list", "x"], now)
+	_ = st.Execute(["SADD", "t:set", "m"], now)
+	_ = st.Execute(["ZADD", "t:zset", "1.0", "z"], now)
+	_ = st.Execute(["XADD", "t:stream", "10-1", "k", "v"], now)
+
+	// Non-integer INCR must fail cleanly without mutating value.
+	match st.Execute(["INCR", "t:str"], now).0 {
+		.Error(_) => {}
+		_ => t.Fail("INCR on non-integer string must fail")
+	}
+	match st.Execute(["gEt", "t:str"], now).0 {
+		.Bulk(v) => t.Equal(v, "not-an-int")
+		_ => t.Fail("mixed-case GET failed or value mutated")
+	}
+
+	// Cross-type WRONGTYPE checks across all 6 keys.
+	let wrongTypeCmds: List[List[String]] = [
+		["HGET", "t:str", "f"], ["LPUSH", "t:str", "a"], ["SADD", "t:str", "a"],
+		["ZADD", "t:str", "1", "a"], ["XADD", "t:str", "*", "k", "v"], ["GET", "t:hash"],
+		["LPOP", "t:hash"], ["GET", "t:list"], ["SCARD", "t:list"], ["GET", "t:set"],
+		["ZCARD", "t:set"], ["GET", "t:zset"], ["XLEN", "t:zset"], ["GET", "t:stream"],
+		["HGET", "t:stream", "k"],
+	]
+	for cmd in wrongTypeCmds {
+		let res = st.Execute(cmd, now)
+		t.Assert(!res.1, "WRONGTYPE must not mutate")
+		match res.0 {
+			.Error(msg) => t.Assert(msg.Contains("WRONGTYPE"), "expected WRONGTYPE, got: " + msg)
+			_ => t.Fail("expected WRONGTYPE error")
+		}
+	}
+}

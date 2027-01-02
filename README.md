@@ -2,10 +2,10 @@ English | [简体中文](README.zh-CN.md)
 
 # lin-redis
 
-**Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server (`v0.3.7`) — powered by `smart-socket` unified RESP2/RESP3 TCP/TLS 1.3 (`Protocol`, `SharedBytes`, pooled write batching, slow-client output buffer backpressure protection), native TLS 1.3 (+ optional mTLS) client & inter-node replication links (`tls 0.5.4`), Redis Streams (`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`), blocking list pops (`BLPOP`/`BRPOP`), Master-Replica `PSYNC` full RDB + incremental replication with `READONLY` & `REPLICAOF NO ONE` failover, all 6 data structures, TTL + LRU eviction, `WATCH`/`MULTI`/`EXEC`, `PUB/SUB`, crash-safe `fsync+rename` AOF + `lz4`/`Crc32c` RDB, constant-time `AUTH`, Prometheus metrics, and OpenTelemetry tracing.**
+**Pure-Lin embeddable in-memory cache engine and standalone RESP2/RESP3 Redis-compatible server (`v0.3.8`) — powered by `smart-socket` unified RESP2/RESP3 TCP/TLS 1.3 (`Protocol`, `SharedBytes`, pooled write batching, slow-client output buffer backpressure protection), native TLS 1.3 (+ optional mTLS) client & inter-node replication links (`tls 0.5.4`), Redis Streams (`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`), blocking list pops (`BLPOP`/`BRPOP`), Master-Replica `PSYNC` full RDB + incremental replication with `READONLY` & `REPLICAOF NO ONE` failover, all 6 data structures, TTL + LRU eviction, `WATCH`/`MULTI`/`EXEC`, `PUB/SUB`, crash-safe `fsync+rename` AOF + `lz4`/`Crc32c` RDB, constant-time `AUTH`, Prometheus metrics, and OpenTelemetry tracing.**
 
 - **100% Pure Lin (Zero FFI)**: Zero FFI (`std.ffi` / `core.ffi` / `@Extern` / `@Link`), built cleanly on pure-Lin community dependencies (`lz4`, `storage`, `prometheus`, `tls`, `otel`, `smart-socket`), with `2` `// SAFETY:`-audited `core.simd.U8x16` `unsafe` CRLF/LF scanner blocks in `src/protocol/resp.lin` verified under `--ubsan`.
-- **Embeddable Library + Tiny Single Binary**: Embed `lin_redis.RedisStore` / `RedisServer` in any Lin service, or run the standalone `lin-redis` v0.3.7 binary.
+- **Embeddable Library + Tiny Single Binary**: Embed `lin_redis.RedisStore` / `RedisServer` in any Lin service, or run the standalone `lin-redis` v0.3.8 binary.
 
 ## Installation
 
@@ -13,7 +13,7 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.7" }
+lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.8" }
 ```
 
 ## Architecture & Directory Layout (`src/` Acyclic DAG)
@@ -103,20 +103,20 @@ pub fun Main() -> I64 {
 
 Measured on `aarch64-macos` (`lin 0.22.0`).
 
-### v0.3.7 Verification Matrix
+### v0.3.8 Verification Matrix
 
-- **Tests (`v0.3.7`)**: `24/24` ×4 (default `3.88s` / `--opt speed` `4.43s` / `--race` `3.86s` / `--ubsan` `3.69s`); `check --deny-warnings --include-tests` `0w`, `semver-check --rev 0.3.6` `0 breaking`
-- **v0.3.7 Highlights**: Native `Mutex` store locking & `std.sync.RwLock`-backed `StoreLock` (zero `Channel[Bool](1)` pseudo-locks), zero-wrapper `pub import` root facade, atomic `fsync+rename` AOF/RDB persistence with strict anti-OOM & trailing-payload fail-closed decoding, loopback TLS 1.3 (+mTLS) Primary -> Replica `PSYNC` & `REPLICAOF NO ONE` failover, `smart-socket` pipelined `Protocol` + `RespWriteBufferPool` + `SharedBytes` + vectored bulk replies, slow-subscriber & slow-replica backpressure eviction under `--race` & `--ubsan`
+- **Tests (`v0.3.8`)**: `28/28` ×4 (default / `--opt speed` / `--race` / `--ubsan`); `check --deny-warnings --include-tests` `0w`, `semver-check --rev 0.3.7` `0 breaking`, `2/2` `// SAFETY:`-audited `unsafe` blocks
+- **v0.3.8 Highlights**: Focused S-grade fault-recovery suite (`src/s_grade_fault_test.lin`: byte-by-byte truncated & malformed RESP frames, corrupt AOF torn-tail + dual-CRC RDB checksum tamper recovery, abrupt TCP client disconnects mid-pipeline and mid-`MULTI` without state corruption, command/arity/`WRONGTYPE` boundary matrix), dependency refresh (`smart-socket 0.2.10`, `storage 0.1.5`), and a `63.03s` 12-worker concurrent stress & fault-recovery run on `aarch64-macos` (`11,493,682` ops, `182.4k ops/s`, `7.20 MiB/s`, `p50=42 us` / `p95=1,190 us` / `p99=12,800 us`, `46.3 MiB` peak RSS, `16,727/16,727` injected faults recovered, `0` unexpected errors; note: 24-hour `x86_64-linux` soak was not run)
 
-### Microbenchmarks (`lin bench --opt speed --time 100ms --samples 3`)
+### Microbenchmarks (`lin bench --opt speed --time 100ms --samples 3`, Lin 0.22.0)
 
 | Benchmark | Median | Throughput | B/op | allocs/op |
 | :--- | :---: | :---: | :---: | :---: |
-| `BenchRespParsePipeline16` | **`5.3 us`** | **`159.8 MB/s`** | `785 B` | `33` |
-| `BenchStoreGetSet` | **`382.8 ns`** | — | **`0 B`** | **`0`** |
-| `BenchZsetAddRange2k` | **`1.1 us`** | — | `560 B` | `2` |
-| `BenchHashOps` | **`613.3 ns`** | — | **`0 B`** | **`0`** |
-| `BenchRdbSaveLoadLz4` (200 keys) | **`164.4 us`** | **`7.9 MB/s`** | `117.7 KB` | `431` |
+| `BenchRespParsePipeline16` | **`5.5 us`** | **`153.4 MB/s`** | `796 B` | `33` |
+| `BenchStoreGetSet` | **`420.5 ns`** | — | **`0 B`** | **`0`** |
+| `BenchZsetAddRange2k` | **`1.3 us`** | — | `557 B` | `2` |
+| `BenchHashOps` | **`647.6 ns`** | — | **`0 B`** | **`0`** |
+| `BenchRdbSaveLoadLz4` (200 keys) | **`194.7 us`** | **`6.7 MB/s`** | `117.7 KB` | `431` |
 
 ## License
 

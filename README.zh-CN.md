@@ -2,10 +2,10 @@
 
 # lin-redis
 
-**纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能 Redis 兼容服务端（`v0.3.7`）：基于 `smart-socket` 统一 RESP2/RESP3 TCP/TLS 1.3 长连接引擎（`Protocol`、`SharedBytes`、池化写批处理与慢客户端输出缓冲背压保护）、原生 TLS 1.3（含可选 mTLS）监听与节点间加密复制链路（`tls 0.5.4`）、完整 Streams（`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`）、阻塞队列弹出（`BLPOP`/`BRPOP`）、主从 `PSYNC` 全量 RDB + 增量同步与 `READONLY`/`REPLICAOF NO ONE` 故障切换、六大核心数据结构、TTL/LRU、`WATCH`/`MULTI`/`EXEC`、`PUB/SUB`、防崩溃 `fsync+rename` AOF + `lz4`/`Crc32c` RDB、常数时间 `AUTH`、Prometheus 指标与 OpenTelemetry 链路追踪。**
+**纯 Lin 可嵌入内存缓存引擎与独立 RESP2/RESP3 高性能 Redis 兼容服务端（`v0.3.8`）：基于 `smart-socket` 统一 RESP2/RESP3 TCP/TLS 1.3 长连接引擎（`Protocol`、`SharedBytes`、池化写批处理与慢客户端输出缓冲背压保护）、原生 TLS 1.3（含可选 mTLS）监听与节点间加密复制链路（`tls 0.5.4`）、完整 Streams（`XADD`/`XRANGE`/`XREAD BLOCK`/`XDEL`/`XTRIM`）、阻塞队列弹出（`BLPOP`/`BRPOP`）、主从 `PSYNC` 全量 RDB + 增量同步与 `READONLY`/`REPLICAOF NO ONE` 故障切换、六大核心数据结构、TTL/LRU、`WATCH`/`MULTI`/`EXEC`、`PUB/SUB`、防崩溃 `fsync+rename` AOF + `lz4`/`Crc32c` RDB、常数时间 `AUTH`、Prometheus 指标与 OpenTelemetry 链路追踪。**
 
 - **100% 纯 Lin（零 FFI）**：零 FFI（`std.ffi` / `core.ffi` / `@Extern` / `@Link`），仅依赖纯 Lin 社区包（`lz4`、`storage`、`prometheus`、`tls`、`otel`、`smart-socket`）；`src/protocol/resp.lin` 内含 `2` 处附带 `// SAFETY:` 审计注释的 `core.simd.U8x16` `unsafe` CRLF/LF 扫描块，并通过 `--ubsan` 验证。
-- **可内嵌库 + 极致小单二进制**：可直接内嵌 `lin_redis.RedisStore` / `RedisServer`，也可运行独立 v0.3.7 单二进制。
+- **可内嵌库 + 极致小单二进制**：可直接内嵌 `lin_redis.RedisStore` / `RedisServer`，也可运行独立 v0.3.8 单二进制。
 
 ## 安装
 
@@ -13,7 +13,7 @@
 
 ```toml
 [dependencies]
-lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.7" }
+lin_redis = { pkg = "lin-community/lin-redis", version = "0.3.8" }
 ```
 
 ## 架构与分层目录结构（`src/` 无环 DAG）
@@ -103,20 +103,20 @@ pub fun Main() -> I64 {
 
 实测环境：`aarch64-macos` · `lin 0.22.0`。
 
-### v0.3.7 验证结果
+### v0.3.8 验证结果
 
-- **测试矩阵（`v0.3.7`）**：`24/24` ×4（默认 `3.88s` / `--opt speed` `4.43s` / `--race` `3.86s` / `--ubsan` `3.69s`）；`check --deny-warnings --include-tests` `0w`，`semver-check --rev 0.3.6` `0 breaking`
-- **v0.3.7 核心升级**：原生 `Mutex` 存储锁与 `std.sync.RwLock` `StoreLock`（零 `Channel[Bool](1)` 伪锁）、`pub import` 零包装根门面、原子 `fsync+rename` AOF/RDB 持久化与严格防 OOM/尾随字节 fail-closed 解码、本地回环 TLS 1.3（+mTLS）主从 `PSYNC` 与 `REPLICAOF NO ONE` 故障切换、`smart-socket` 管线 `Protocol` + `RespWriteBufferPool` + `SharedBytes` + 向量化 Bulk 回复、以及慢订阅者/慢从节点有界 `WriteBuffer` 背压断开保护（`--race` / `--ubsan` 全绿）
+- **测试矩阵（`v0.3.8`）**：`28/28` ×4（默认 / `--opt speed` / `--race` / `--ubsan`）；`check --deny-warnings --include-tests` `0w`，`semver-check --rev 0.3.7` `0 breaking`，`2/2` `// SAFETY:` 审计通过
+- **v0.3.8 核心升级**：新增 S 级故障恢复与边界回归测试集（`src/s_grade_fault_test.lin`：逐字节截断与畸形 RESP 帧、AOF 撕裂尾 + 双重 CRC32C RDB 篡改恢复、管线与未提交 `MULTI` 中途强制断连无状态污染、命令/参数数/`WRONGTYPE` 边界矩阵）、依赖刷新（`smart-socket 0.2.10`、`storage 0.1.5`），并完成 `aarch64-macos` 本地 `63.03s` 12 并发压力与故障恢复实测（`11,493,682` ops、`182.4k ops/s`、`7.20 MiB/s`、`p50=42 us` / `p95=1,190 us` / `p99=12,800 us`、`46.3 MiB` 峰值 RSS、`16,727/16,727` 故障注入全数恢复、`0` 意外错误；注：未在 `x86_64-linux` 上执行 24 小时 soak）
 
-### 微基准测试（`lin bench --opt speed --time 100ms --samples 3`）
+### 微基准测试（`lin bench --opt speed --time 100ms --samples 3`，Lin 0.22.0）
 
 | 基准项 | 中位耗时 | 吞吐 | 单次内存 | 分配次数 |
 | :--- | :---: | :---: | :---: | :---: |
-| `BenchRespParsePipeline16` | **`5.3 us`** | **`159.8 MB/s`** | `785 B` | `33` |
-| `BenchStoreGetSet` | **`382.8 ns`** | — | **`0 B`** | **`0`** |
-| `BenchZsetAddRange2k` | **`1.1 us`** | — | `560 B` | `2` |
-| `BenchHashOps` | **`613.3 ns`** | — | **`0 B`** | **`0`** |
-| `BenchRdbSaveLoadLz4`（200 键） | **`164.4 us`** | **`7.9 MB/s`** | `117.7 KB` | `431` |
+| `BenchRespParsePipeline16` | **`5.5 us`** | **`153.4 MB/s`** | `796 B` | `33` |
+| `BenchStoreGetSet` | **`420.5 ns`** | — | **`0 B`** | **`0`** |
+| `BenchZsetAddRange2k` | **`1.3 us`** | — | `557 B` | `2` |
+| `BenchHashOps` | **`647.6 ns`** | — | **`0 B`** | **`0`** |
+| `BenchRdbSaveLoadLz4`（200 键） | **`194.7 us`** | **`6.7 MB/s`** | `117.7 KB` | `431` |
 
 ## 许可证
 

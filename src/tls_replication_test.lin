@@ -323,7 +323,7 @@ pub fun TestMasterReplicaPsyncReadOnlyAndFailover(t: ^testing.Test) {
 		_ => t.Fail("missing pre-sync stream on replica")
 	}
 
-	// Incremental live RESP command propagation
+	// Incremental live RESP command propagation (wait for last command in FIFO sequence)
 	_ = SendTcpCmdAndRead(var mCli, ["SET", "live_k", "live_v"])
 	_ = SendTcpCmdAndRead(var mCli, ["XADD", "events", "*", "phase", "incremental"])
 	_ = SendTcpCmdAndRead(var mCli, ["LPUSH", "repl_list", "item1"])
@@ -331,8 +331,8 @@ pub fun TestMasterReplicaPsyncReadOnlyAndFailover(t: ^testing.Test) {
 	var incOk = false
 	var wt: I64 = 0
 	for wt < 100 {
-		if let .Ok(.Bulk(v)) = SendTcpCmdAndRead(var rCli, ["GET", "live_k"]) {
-			if v == "live_v" {
+		if let .Ok(.Int(n)) = SendTcpCmdAndRead(var rCli, ["LLEN", "repl_list"]) {
+			if n == 1 {
 				incOk = true
 				break
 			}
@@ -340,7 +340,11 @@ pub fun TestMasterReplicaPsyncReadOnlyAndFailover(t: ^testing.Test) {
 		time.SleepMillis(20)
 		wt += 1
 	}
-	t.Assert(incOk, "incremental SET propagated to replica")
+	t.Assert(incOk, "incremental SET/XADD/LPUSH propagated to replica")
+	match SendTcpCmdAndRead(var rCli, ["GET", "live_k"]) {
+		.Ok(.Bulk(v)) => t.Equal(v, "live_v", "incremental SET propagated to replica")
+		_ => t.Fail("incremental SET missing on replica")
+	}
 	match SendTcpCmdAndRead(var rCli, ["XLEN", "events"]) {
 		.Ok(.Int(n)) => t.Equal(n, 2, "incremental XADD propagated to replica")
 		_ => t.Fail("incremental XADD missing on replica")
